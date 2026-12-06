@@ -137,13 +137,20 @@
             const proxiedQuery = ({
                 query(parameters) {
                     if (parameters && parameters.name === 'notifications') {
-                        const state = (typeof Notification !== 'undefined' && Notification.permission === 'default')
+                        const expected = (typeof Notification !== 'undefined' && Notification.permission === 'default')
                             ? 'prompt'
                             : (typeof Notification !== 'undefined' ? Notification.permission : 'prompt');
-                        return Promise.resolve({
-                            state: state,
-                            name: 'notifications',
-                            onchange: null
+                        return origQuery.call(this, parameters).then(status => {
+                            if (status && status.state !== expected) {
+                                try {
+                                    Object.defineProperty(status, 'state', {
+                                        get: makeNative(({ state() { return expected; } }).state, 'get state'),
+                                        configurable: true,
+                                        enumerable: true,
+                                    });
+                                } catch (_) {}
+                            }
+                            return status;
                         });
                     }
                     return origQuery.call(this, parameters);
@@ -196,11 +203,22 @@
             const pluginNamedItem = makeNative(({ namedItem(name) { return plugins[name] || null; } }).namedItem, 'namedItem');
             const pluginRefresh = makeNative(({ refresh() {} }).refresh, 'refresh');
 
+            const iterFn = makeNative(function () {
+                let i = 0;
+                const self = this;
+                return {
+                    next() {
+                        return i < self.length ? { value: self[i++], done: false } : { value: undefined, done: true };
+                    }
+                };
+            }, 'values');
+
             Object.defineProperties(plugins, {
                 length: { value: pluginData.length, enumerable: false },
                 item: { value: pluginItem, enumerable: false },
                 namedItem: { value: pluginNamedItem, enumerable: false },
                 refresh: { value: pluginRefresh, enumerable: false },
+                [Symbol.iterator]: { value: iterFn, enumerable: false },
             });
 
             const mimeItem = makeNative(({ item(i) { return mimeTypes[i] || null; } }).item, 'item');
@@ -210,6 +228,7 @@
                 length: { value: pluginData.length, enumerable: false },
                 item: { value: mimeItem, enumerable: false },
                 namedItem: { value: mimeNamedItem, enumerable: false },
+                [Symbol.iterator]: { value: iterFn, enumerable: false },
             });
 
             defineProtoGetter(navProto, 'plugins', () => plugins);
@@ -287,11 +306,22 @@
                 }
                 return obj;
             };
-            const fakeVoices = [
-                makeVoice({ default: true, lang: 'en-US', localService: true, name: 'Microsoft David - English (United States)', voiceURI: 'Microsoft David - English (United States)' }),
-                makeVoice({ default: false, lang: 'en-US', localService: true, name: 'Microsoft Zira - English (United States)', voiceURI: 'Microsoft Zira - English (United States)' }),
-                makeVoice({ default: false, lang: 'en-US', localService: true, name: 'Google US English', voiceURI: 'Google US English' })
-            ];
+            const fakeVoices = uaStr.includes('Mac OS X')
+                ? [
+                    makeVoice({ default: true, lang: 'en-US', localService: true, name: 'Samantha', voiceURI: 'Samantha' }),
+                    makeVoice({ default: false, lang: 'en-US', localService: true, name: 'Alex', voiceURI: 'Alex' }),
+                    makeVoice({ default: false, lang: 'en-US', localService: false, name: 'Google US English', voiceURI: 'Google US English' }),
+                ]
+                : uaStr.includes('Linux') && !uaStr.includes('Android')
+                    ? [
+                        makeVoice({ default: true, lang: 'en-US', localService: false, name: 'Google US English', voiceURI: 'Google US English' }),
+                        makeVoice({ default: false, lang: 'en-GB', localService: false, name: 'Google UK English Female', voiceURI: 'Google UK English Female' }),
+                    ]
+                    : [
+                        makeVoice({ default: true, lang: 'en-US', localService: true, name: 'Microsoft David - English (United States)', voiceURI: 'Microsoft David - English (United States)' }),
+                        makeVoice({ default: false, lang: 'en-US', localService: true, name: 'Microsoft Zira - English (United States)', voiceURI: 'Microsoft Zira - English (United States)' }),
+                        makeVoice({ default: false, lang: 'en-US', localService: false, name: 'Google US English', voiceURI: 'Google US English' }),
+                    ];
             const getVoices = ({
                 getVoices() {
                     const real = origGetVoices.call(this);
@@ -340,13 +370,19 @@
     try {
         if (window.outerWidth === 0 || window.outerWidth === window.innerWidth) {
             Object.defineProperty(window, 'outerWidth', {
-                get: makeNative(({ outerWidth() { return window.innerWidth + 16; } }).outerWidth, 'get outerWidth'),
+                get: makeNative(({ outerWidth() {
+                    const target = window.innerWidth + 16;
+                    return (window.screen && window.screen.width > 0) ? Math.min(window.screen.width, target) : target;
+                } }).outerWidth, 'get outerWidth'),
                 configurable: true
             });
         }
         if (window.outerHeight === 0 || window.outerHeight === window.innerHeight) {
             Object.defineProperty(window, 'outerHeight', {
-                get: makeNative(({ outerHeight() { return window.innerHeight + 87; } }).outerHeight, 'get outerHeight'),
+                get: makeNative(({ outerHeight() {
+                    const target = window.innerHeight + 87;
+                    return (window.screen && window.screen.height > 0) ? Math.min(window.screen.height, target) : target;
+                } }).outerHeight, 'get outerHeight'),
                 configurable: true
             });
         }

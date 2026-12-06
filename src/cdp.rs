@@ -5,13 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
 use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 
 use crate::error::{DriverError, DriverResult};
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+type PendingEntry = (Option<String>, oneshot::Sender<Result<Value, String>>);
+type Pending = Arc<Mutex<HashMap<u64, PendingEntry>>>;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -29,7 +30,7 @@ pub struct CdpConnection {
     pending: Pending,
     event_tx: broadcast::Sender<CdpEvent>,
     closed: Arc<AtomicBool>,
-    close_notify: Arc<Notify>,
+    close_tx: watch::Sender<bool>,
 }
 
 impl CdpConnection {
@@ -52,14 +53,20 @@ impl CdpConnection {
         let event_tx_clone = event_tx.clone();
         let closed = Arc::new(AtomicBool::new(false));
         let closed_recv = Arc::clone(&closed);
-        let close_notify = Arc::new(Notify::new());
-        let close_write = Arc::clone(&close_notify);
-        let close_read = Arc::clone(&close_notify);
+        let (close_tx, mut close_write_rx) = watch::channel(false);
+        let mut close_read_rx = close_tx.subscribe();
 
         tokio::spawn(async move {
             loop {
+                if *close_write_rx.borrow() {
+                    break;
+                }
                 tokio::select! {
-                    _ = close_write.notified() => break,
+                    _ = close_write_rx.changed() => {
+                        if *close_write_rx.borrow() {
+                            break;
+                        }
+                    }
                     msg = outgoing_rx.recv() => {
                         match msg {
                             Some(m) => {
@@ -77,8 +84,16 @@ impl CdpConnection {
 
         tokio::spawn(async move {
             loop {
+                if *close_read_rx.borrow() {
+                    break;
+                }
                 let item = tokio::select! {
-                    _ = close_read.notified() => break,
+                    _ = close_read_rx.changed() => {
+                        if *close_read_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
                     next = read.next() => next,
                 };
                 let Some(Ok(msg)) = item else { break };
@@ -86,8 +101,8 @@ impl CdpConnection {
                     Message::Text(text) => {
                         let Ok(json) = serde_json::from_str::<Value>(&text) else { continue };
                         if let Some(id) = json.get("id").and_then(|v| v.as_u64()) {
-                            let chan = pending_recv.lock().await.remove(&id);
-                            if let Some(chan) = chan {
+                            let entry = pending_recv.lock().await.remove(&id);
+                            if let Some((_, chan)) = entry {
                                 let res = match json.get("error") {
                                     Some(err) => Err(err.to_string()),
                                     None => Ok(json.get("result").cloned().unwrap_or(Value::Null)),
@@ -100,6 +115,14 @@ impl CdpConnection {
                                 .and_then(|s| s.as_str())
                                 .map(str::to_string);
                             let params = json.get("params").cloned().unwrap_or(Value::Null);
+                            // Immediately fail any in-flight RPCs targeting a detached session so
+                            // callers (e.g. `window.close()` or crashed tabs) never hang for 60s.
+                            if method == "Target.detachedFromTarget" {
+                                if let Some(detached_sid) = params.get("sessionId").and_then(|v| v.as_str()) {
+                                    let mut map = pending_recv.lock().await;
+                                    map.retain(|_, (sid, _)| sid.as_deref() != Some(detached_sid));
+                                }
+                            }
                             let _ = event_tx_clone.send(CdpEvent {
                                 session_id,
                                 method: method.to_string(),
@@ -127,7 +150,7 @@ impl CdpConnection {
             pending,
             event_tx,
             closed,
-            close_notify,
+            close_tx,
         }))
     }
 
@@ -139,7 +162,7 @@ impl CdpConnection {
     /// Immediately closes the underlying CDP WebSocket so Chromium cleans up sessions/Fetch on this connection.
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        self.close_notify.notify_waiters();
+        let _ = self.close_tx.send(true);
     }
 
     pub async fn call_raw(
@@ -148,6 +171,13 @@ impl CdpConnection {
         method: &str,
         params: Value,
     ) -> DriverResult<Value> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(DriverError::Connection(format!(
+                "CDP Call [{}] thất bại: kết nối đã đóng",
+                method
+            )));
+        }
+
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let payload = match session_id {
             Some(sid) => json!({ "id": id, "sessionId": sid, "method": method, "params": params }),
@@ -155,11 +185,29 @@ impl CdpConnection {
         };
 
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
+        {
+            let mut pending = self.pending.lock().await;
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(DriverError::Connection(format!(
+                    "CDP Call [{}] thất bại: kết nối đã đóng",
+                    method
+                )));
+            }
+            pending.insert(id, (session_id.map(str::to_string), tx));
+        }
 
         if let Err(e) = self.outgoing_tx.send(payload.to_string()) {
             self.pending.lock().await.remove(&id);
             return Err(DriverError::Connection(format!("Không thể gửi lệnh CDP [{}]: {}", method, e)));
+        }
+
+        // Re-check closed after enqueue so a concurrent read-loop shutdown can never orphan `id` for 60s
+        if self.closed.load(Ordering::SeqCst) {
+            self.pending.lock().await.remove(&id);
+            return Err(DriverError::Connection(format!(
+                "CDP Call [{}] thất bại: kết nối đã đóng",
+                method
+            )));
         }
 
         match tokio::time::timeout(CALL_TIMEOUT, rx).await {
@@ -236,7 +284,11 @@ impl SessionEventRx {
     pub async fn recv(&mut self) -> Result<(String, Value), broadcast::error::RecvError> {
         loop {
             match self.rx.recv().await {
-                Ok(ev) => match &self.filter {
+                Ok(ev) => {
+                    if ev.method == "_internal.wsClosed" {
+                        return Err(broadcast::error::RecvError::Closed);
+                    }
+                    match &self.filter {
                     SessionFilter::Session(sid) => {
                         if ev.session_id.as_deref() == Some(sid.as_str()) {
                             return Ok((ev.method, ev.params));
@@ -285,7 +337,8 @@ impl SessionEventRx {
                             }
                         }
                     }
-                },
+                    }
+                }
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(e) => return Err(e),
             }

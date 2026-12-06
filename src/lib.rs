@@ -3,9 +3,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::{watch, Mutex, OnceCell};
 use tokio::task::JoinHandle;
 
 mod browser;
@@ -71,6 +71,9 @@ fn py_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
     }
     if let Ok(i) = obj.extract::<i64>() {
         return Ok(Value::Number(i.into()));
+    }
+    if let Ok(u) = obj.extract::<u64>() {
+        return Ok(Value::Number(u.into()));
     }
     if let Ok(f) = obj.extract::<f64>() {
         if let Some(n) = serde_json::Number::from_f64(f) {
@@ -248,8 +251,9 @@ impl StealthMode {
 }
 
 /// Injects evasion script (per `StealthMode`) + headless UA override + nested OOPIF auto-attach ONCE per target.
-/// Pipelines commands concurrently with optional `Runtime.runIfWaitingForDebugger` in strict wire order so
-/// `<a target="_blank">` (`canAccessOpener: false`) targets paused at `waitForDebuggerOnStart` never deadlock.
+/// Pipelines commands concurrently with `Runtime.runIfWaitingForDebugger` in strict wire order so targets
+/// paused at `waitForDebuggerOnStart` never deadlock. Because Chromium tracks `waitingForDebugger` per CDP
+/// session, any subsequent auto-attached session with `resume_if_waiting=true` is also explicitly resumed.
 async fn arm_target_once(
     conn: &Arc<CdpConnection>,
     armed: &ArmedMap,
@@ -266,6 +270,7 @@ async fn arm_target_once(
                 .or_insert_with(|| Arc::new(OnceCell::new())),
         )
     };
+    let mut resumed_this_session = false;
     cell.get_or_init(|| async {
         let f_ua = async {
             if stealth != StealthMode::Off {
@@ -310,16 +315,26 @@ async fn arm_target_once(
                 "flatten": true
             }),
         );
+        // Always pipeline `Runtime.runIfWaitingForDebugger` in strict wire order (harmless no-op
+        // if this session wasn't paused).
         let f_resume = async {
-            if resume_if_waiting {
-                let _ = conn
-                    .call_raw(Some(session_id), "Runtime.runIfWaitingForDebugger", json!({}))
-                    .await;
-            }
+            let _ = conn
+                .call_raw(Some(session_id), "Runtime.runIfWaitingForDebugger", json!({}))
+                .await;
         };
         let (_, _, _, _, _) = tokio::join!(f_ua, f_evasion, f_page, f_auto, f_resume);
+        resumed_this_session = true;
     })
     .await;
+
+    // `waitingForDebugger` is per-session in Chromium: if another session armed this target first
+    // (e.g. concurrent `new_tab()` racing ahead of `Target.attachedToTarget`), we must still resume
+    // THIS paused session or the target stays permanently frozen.
+    if resume_if_waiting && !resumed_this_session {
+        let _ = conn
+            .call_raw(Some(session_id), "Runtime.runIfWaitingForDebugger", json!({}))
+            .await;
+    }
 }
 
 type ContextConfigMap = Arc<Mutex<HashMap<String, (Option<String>, Option<ProxyAuth>, ContextOptions)>>>;
@@ -332,6 +347,8 @@ pub struct BrowserCore {
     armed_targets: ArmedMap,
     crashed_sessions: Arc<Mutex<HashSet<String>>>,
     api_created_targets: Arc<Mutex<HashSet<String>>>,
+    emitted_popups: Arc<Mutex<HashSet<String>>>,
+    in_flight_creates: Arc<AtomicUsize>,
     context_configs: ContextConfigMap,
     headless_ua: Option<Value>,
     stealth: StealthMode,
@@ -343,6 +360,25 @@ pub struct BrowserCore {
     port: u16,
     user_data_dir: String,
     ws_url: String,
+}
+
+impl Drop for BrowserCore {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Ok(mut g) = self.auto_attach_task.try_lock() {
+            if let Some(h) = g.take() {
+                h.abort();
+            }
+        }
+        self.conn.close();
+    }
+}
+
+struct InFlightCreateGuard(Arc<AtomicUsize>);
+impl Drop for InFlightCreateGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn evict_python_session(session_id: &str) {
@@ -450,6 +486,8 @@ impl BrowserCore {
         let armed_targets: ArmedMap = Arc::new(Mutex::new(HashMap::new()));
         let crashed_sessions: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let api_created_targets: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let emitted_popups: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let in_flight_creates = Arc::new(AtomicUsize::new(0));
         let context_configs: ContextConfigMap = Arc::new(Mutex::new(HashMap::new()));
 
         // Subscribe BEFORE enabling Target.setAutoAttach so no early child target event is missed
@@ -460,6 +498,8 @@ impl BrowserCore {
         let armed_sup = Arc::clone(&armed_targets);
         let crashed_sup = Arc::clone(&crashed_sessions);
         let api_sup = Arc::clone(&api_created_targets);
+        let emitted_sup = Arc::clone(&emitted_popups);
+        let creates_sup = Arc::clone(&in_flight_creates);
         let ua_sup = headless_ua.clone();
 
         let auto_attach_task = tokio::spawn(async move {
@@ -470,6 +510,7 @@ impl BrowserCore {
                     Err(_) => break,
                 };
                 match ev.method.as_str() {
+                    "_internal.wsClosed" => break,
                     "Target.targetCreated" => {
                         let ttype = ev
                             .params
@@ -498,13 +539,24 @@ impl BrowserCore {
                         // they were not created programmatically by `new_tab()`.
                         if ttype == "page" && !tid.is_empty() && opener_id.is_none() {
                             let api_c = Arc::clone(&api_sup);
+                            let emitted_c = Arc::clone(&emitted_sup);
+                            let creates_c = Arc::clone(&creates_sup);
                             let sessions_c = Arc::clone(&sessions_sup);
                             let conn_c = Arc::clone(&conn_sup);
                             tokio::spawn(async move {
                                 tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+                                for _ in 0..8 {
+                                    if creates_c.load(Ordering::SeqCst) == 0 {
+                                        break;
+                                    }
+                                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                                }
                                 if api_c.lock().await.contains(&tid)
                                     || sessions_c.lock().await.contains_key(&tid)
                                 {
+                                    return;
+                                }
+                                if !emitted_c.lock().await.insert(tid.clone()) {
                                     return;
                                 }
                                 conn_c.emit_internal(
@@ -561,6 +613,8 @@ impl BrowserCore {
                         let conn_c = Arc::clone(&conn_sup);
                         let armed_c = Arc::clone(&armed_sup);
                         let api_c = Arc::clone(&api_sup);
+                        let emitted_c = Arc::clone(&emitted_sup);
+                        let creates_c = Arc::clone(&creates_sup);
                         let ua_c = ua_sup.clone();
                         tokio::spawn(async move {
                             if (ttype == "page" || ttype == "iframe") && !tid.is_empty() {
@@ -572,11 +626,20 @@ impl BrowserCore {
                                     .await;
                             }
                             // Notify popup waiters ONLY after stealth arming + debugger resume finish.
-                            // Also emit when openerId is absent (implicit rel="noopener" on <a target="_blank">)
-                            // as long as the target was not created programmatically by new_tab().
+                            // Wait briefly for in-flight `Target.createTarget` so `new_tab()` is never misclassified as a popup.
                             if ttype == "page" && !tid.is_empty() {
+                                if opener_id.is_none() {
+                                    for _ in 0..8 {
+                                        if creates_c.load(Ordering::SeqCst) == 0 {
+                                            break;
+                                        }
+                                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                                    }
+                                }
                                 let is_api = api_c.lock().await.contains(&tid);
-                                if opener_id.is_some() || !is_api {
+                                if (opener_id.is_some() || !is_api)
+                                    && emitted_c.lock().await.insert(tid.clone())
+                                {
                                     conn_c.emit_internal(
                                         "_internal.popupReady",
                                         json!({
@@ -601,6 +664,8 @@ impl BrowserCore {
                             sessions_sup.lock().await.retain(|_, v| v != sid);
                             tabs_sup.lock().await.retain(|_, t| t.session_id() != sid);
                             crashed_sup.lock().await.remove(sid);
+                            let sid_owned = sid.to_string();
+                            tokio::task::spawn_blocking(move || evict_python_session(&sid_owned));
                         }
                     }
                     "Target.targetDestroyed" => {
@@ -609,6 +674,7 @@ impl BrowserCore {
                             sessions_sup.lock().await.remove(tid);
                             armed_sup.lock().await.remove(tid);
                             api_sup.lock().await.remove(tid);
+                            emitted_sup.lock().await.remove(tid);
                         }
                     }
                     _ => {}
@@ -636,6 +702,8 @@ impl BrowserCore {
             armed_targets,
             crashed_sessions,
             api_created_targets,
+            emitted_popups,
+            in_flight_creates,
             context_configs,
             headless_ua,
             stealth,
@@ -762,19 +830,24 @@ impl BrowserCore {
         opts: &ContextOptions,
     ) -> DriverResult<Arc<Tab>> {
         self.ensure_open().await?;
-        let res = self
-            .conn
-            .call(
-                "Target.createTarget",
-                json!({ "url": "about:blank", "browserContextId": ctx_id }),
-            )
-            .await?;
-        let target_id = res
-            .get("targetId")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| DriverError::Connection("Target.createTarget không trả targetId".to_string()))?
-            .to_string();
-        self.api_created_targets.lock().await.insert(target_id.clone());
+        let target_id = {
+            self.in_flight_creates.fetch_add(1, Ordering::SeqCst);
+            let _guard = InFlightCreateGuard(Arc::clone(&self.in_flight_creates));
+            let res = self
+                .conn
+                .call(
+                    "Target.createTarget",
+                    json!({ "url": "about:blank", "browserContextId": ctx_id }),
+                )
+                .await?;
+            let tid = res
+                .get("targetId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| DriverError::Connection("Target.createTarget không trả targetId".to_string()))?
+                .to_string();
+            self.api_created_targets.lock().await.insert(tid.clone());
+            tid
+        };
         let tab = self
             .attach_with_context(target_id, proxy, proxy_auth, Some(ctx_id.to_string()))
             .await?;
@@ -892,28 +965,36 @@ impl BrowserCore {
     async fn list_tabs(&self) -> DriverResult<Vec<Arc<Tab>>> {
         self.ensure_open().await?;
         let res = self.conn.call("Target.getTargets", json!({})).await?;
-        let page_ids: Vec<String> = res
+        let pages: Vec<(String, Option<String>)> = res
             .get("targetInfos")
             .and_then(|v| v.as_array())
             .map(|arr| {
                 arr.iter()
                     .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
-                    .filter_map(|t| t.get("targetId").and_then(|v| v.as_str()).map(str::to_string))
+                    .filter_map(|t| {
+                        let tid = t.get("targetId").and_then(|v| v.as_str())?.to_string();
+                        let bcid = t
+                            .get("browserContextId")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        Some((tid, bcid))
+                    })
                     .collect()
             })
             .unwrap_or_default();
 
         {
             let mut cache = self.tabs.lock().await;
-            cache.retain(|id, _| page_ids.iter().any(|p| p == id));
+            cache.retain(|id, _| pages.iter().any(|(p, _)| p == id));
         }
 
-        let mut out = Vec::with_capacity(page_ids.len());
-        for tid in page_ids {
+        let mut out = Vec::with_capacity(pages.len());
+        for (tid, bcid) in pages {
             let cached = self.tabs.lock().await.get(&tid).cloned();
             match cached {
                 Some(tab) => out.push(tab),
-                None => out.push(self.attach(tid).await?),
+                None => out.push(self.attach_discovered_target(tid, bcid).await?),
             }
         }
         Ok(out)
@@ -929,16 +1010,21 @@ impl BrowserCore {
     async fn new_tab(&self, url: &str) -> DriverResult<Arc<Tab>> {
         self.ensure_open().await?;
         // Create blank target via CDP WebSocket so evasion + proxy auth are armed before first navigation
-        let res = self
-            .conn
-            .call("Target.createTarget", json!({ "url": "about:blank" }))
-            .await?;
-        let target_id = res
-            .get("targetId")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| DriverError::Connection("Target.createTarget không trả targetId".to_string()))?
-            .to_string();
-        self.api_created_targets.lock().await.insert(target_id.clone());
+        let target_id = {
+            self.in_flight_creates.fetch_add(1, Ordering::SeqCst);
+            let _guard = InFlightCreateGuard(Arc::clone(&self.in_flight_creates));
+            let res = self
+                .conn
+                .call("Target.createTarget", json!({ "url": "about:blank" }))
+                .await?;
+            let tid = res
+                .get("targetId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| DriverError::Connection("Target.createTarget không trả targetId".to_string()))?
+                .to_string();
+            self.api_created_targets.lock().await.insert(tid.clone());
+            tid
+        };
         let tab = self.attach(target_id).await?;
         if url != "about:blank" {
             tab.get(url, None, "load").await?;
@@ -1001,6 +1087,7 @@ impl BrowserCore {
         self.armed_targets.lock().await.clear();
         self.crashed_sessions.lock().await.clear();
         self.api_created_targets.lock().await.clear();
+        self.emitted_popups.lock().await.clear();
         self.context_configs.lock().await.clear();
 
         if self.detached.load(Ordering::SeqCst) {
@@ -2069,21 +2156,23 @@ impl PyTab {
     // network routing, event streams & lazy auto-retrying locators
     #[pyo3(signature = (methods=None))]
     fn _event_stream(&self, methods: Option<Vec<String>>) -> PyEventStream {
+        let (close_tx, _rx) = watch::channel(false);
         PyEventStream {
             rx: Arc::new(Mutex::new(self.inner.cdp.subscribe())),
             methods: Arc::new(methods),
-            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            close_tx: Arc::new(close_tx),
         }
     }
 
     fn _popup_event_stream(&self) -> PyEventStream {
+        let (close_tx, _rx) = watch::channel(false);
         PyEventStream {
             rx: Arc::new(Mutex::new(self.inner.cdp.subscribe_popups(
                 self.inner.target_id.clone(),
                 self.inner.context_id().map(str::to_string),
             ))),
             methods: Arc::new(None),
-            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            close_tx: Arc::new(close_tx),
         }
     }
 
@@ -2143,6 +2232,10 @@ impl PyTab {
 
     fn _abort_auth_task(&self) {
         self.inner.abort_auth_task();
+    }
+
+    fn _restore_proxy_auth<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        fut!(py, self.inner, |t| t.restore_proxy_auth().await)
     }
 
     #[pyo3(signature = (url_pattern, handler, stage="request".to_string()))]
@@ -2330,7 +2423,7 @@ impl PyTab {
 pub struct PyEventStream {
     rx: Arc<Mutex<SessionEventRx>>,
     methods: Arc<Option<Vec<String>>>,
-    closed: Arc<std::sync::atomic::AtomicBool>,
+    close_tx: Arc<watch::Sender<bool>>,
 }
 
 #[pymethods]
@@ -2339,12 +2432,12 @@ impl PyEventStream {
     fn next<'py>(&self, py: Python<'py>, timeout_ms: Option<u64>) -> PyResult<Bound<'py, PyAny>> {
         let rx = Arc::clone(&self.rx);
         let methods = Arc::clone(&self.methods);
-        let closed = Arc::clone(&self.closed);
+        let mut close_rx = self.close_tx.subscribe();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let deadline = timeout_ms.map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
             let mut guard = rx.lock().await;
             loop {
-                if closed.load(std::sync::atomic::Ordering::Relaxed) {
+                if *close_rx.borrow() {
                     return Ok(PyJson(Value::Null));
                 }
                 let ev = if let Some(dl) = deadline {
@@ -2352,12 +2445,30 @@ impl PyEventStream {
                     if now >= dl {
                         return Ok(PyJson(Value::Null));
                     }
-                    match tokio::time::timeout(dl - now, guard.recv()).await {
-                        Ok(r) => r,
-                        Err(_) => return Ok(PyJson(Value::Null)),
+                    tokio::select! {
+                        _ = close_rx.changed() => {
+                            if *close_rx.borrow() {
+                                return Ok(PyJson(Value::Null));
+                            }
+                            continue;
+                        }
+                        res = tokio::time::timeout(dl - now, guard.recv()) => {
+                            match res {
+                                Ok(r) => r,
+                                Err(_) => return Ok(PyJson(Value::Null)),
+                            }
+                        }
                     }
                 } else {
-                    guard.recv().await
+                    tokio::select! {
+                        _ = close_rx.changed() => {
+                            if *close_rx.borrow() {
+                                return Ok(PyJson(Value::Null));
+                            }
+                            continue;
+                        }
+                        r = guard.recv() => r,
+                    }
                 };
                 match ev {
                     Ok((method, params)) => {
@@ -2377,7 +2488,7 @@ impl PyEventStream {
     }
 
     fn close(&self) {
-        self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.close_tx.send(true);
     }
 }
 

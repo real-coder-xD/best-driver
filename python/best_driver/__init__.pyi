@@ -1037,7 +1037,7 @@ class Tab:
         """Open a live async stream of popup `Tab`s opened by this tab (stealth-safe, no `Runtime.enable`)."""
         ...
 
-    def listen_console(self, types: Optional[Sequence[str]] = None) -> ConsoleStream:
+    def listen_console(self, types: Optional[Union[str, Sequence[str]]] = None) -> ConsoleStream:
         """Open an opt-in async stream of JS `console.*` messages (`Runtime.enable` while active, `Runtime.disable` on exit)."""
         ...
 

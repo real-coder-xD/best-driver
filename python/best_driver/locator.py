@@ -228,12 +228,19 @@ class Locator:
             return []
         for st in self._steps[1:]:
             next_nodes: List[Any] = []
+            seen_ids: set[int] = set()
             for parent in nodes:
                 try:
                     found = await parent.eles(st.query)
                 except RuntimeError:
                     continue
-                next_nodes.extend(found)
+                for child in found:
+                    bid = getattr(child, "backend_node_id", None)
+                    if bid is not None:
+                        if bid in seen_ids:
+                            continue
+                        seen_ids.add(bid)
+                    next_nodes.append(child)
             nodes = self._apply_step_filters(next_nodes, st)
             if not nodes:
                 return []
@@ -411,8 +418,9 @@ class Locator:
 
     async def press_key(self, key: str, timeout_ms: int = 10000) -> None:
         async def _act(el: Any) -> None:
+            target_tab = await self._resolve_target_tab(timeout_ms=1000) or self._tab
             await el.click()
-            await self._tab.press_key(key)
+            await target_tab.press_key(key)
 
         await self._run_with_retry(timeout_ms, _act)
 

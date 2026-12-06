@@ -9,8 +9,7 @@ import fnmatch
 import inspect
 import json as _json
 import os
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Union
-from urllib.parse import urlsplit
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple, Union
 
 
 def _match_pattern(pattern: Optional[str], url: str) -> bool:
@@ -24,10 +23,15 @@ def _match_pattern(pattern: Optional[str], url: str) -> bool:
 def _split_proxy_creds(raw_proxy: Optional[str]) -> Optional[Tuple[str, str]]:
     if not raw_proxy:
         return None
-    parsed = urlsplit(raw_proxy if "://" in raw_proxy else f"http://{raw_proxy}")
-    if parsed.username is None:
+    rest = raw_proxy.split("://", 1)[1] if "://" in raw_proxy else raw_proxy
+    rest = rest.split("/", 1)[0]
+    if "@" not in rest:
         return None
-    return (parsed.username, parsed.password or "")
+    creds, _hostport = rest.rsplit("@", 1)
+    if ":" in creds:
+        user, pwd = creds.split(":", 1)
+        return (user, pwd)
+    return (creds, "")
 
 
 class Route:
@@ -206,8 +210,23 @@ class _RouteController:
         self.routes: List[Tuple[str, RouteHandler, str]] = []
         self._stream: Any = None
         self._task: Optional[asyncio.Task[None]] = None
+        self._inflight: Set[asyncio.Task[Any]] = set()
         self._proxy_creds = _split_proxy_creds(getattr(tab, "proxy", None))
         self._response_enabled: bool = False
+
+    def _spawn(self, coro: Any) -> None:
+        t = asyncio.create_task(coro)
+        self._inflight.add(t)
+        t.add_done_callback(self._inflight.discard)
+
+    async def _continue_auth(self, rid: str, resp: Dict[str, Any]) -> None:
+        try:
+            await self.tab.send(
+                "Fetch.continueWithAuth",
+                {"requestId": rid, "authChallengeResponse": resp},
+            )
+        except Exception:
+            pass
 
     async def start(self) -> None:
         need_response = any(stage == "response" for _, _, stage in self.routes)
@@ -245,10 +264,19 @@ class _RouteController:
             self._task = None
         self._stream = None
         self._response_enabled = False
+        for t in list(self._inflight):
+            if not t.done():
+                t.cancel()
+        self._inflight.clear()
         try:
             await self.tab.send("Fetch.disable", {})
         except Exception:
             pass
+        if self._proxy_creds is not None and hasattr(self.tab, "_restore_proxy_auth"):
+            try:
+                await self.tab._restore_proxy_auth()
+            except Exception:
+                pass
 
     async def _dispatch_pause(self, params: Dict[str, Any]) -> None:
         route = Route(self.tab, params)
@@ -282,7 +310,7 @@ class _RouteController:
                 method = ev.get("method")
                 params = ev.get("params") or {}
                 if method == "Fetch.requestPaused":
-                    asyncio.create_task(self._dispatch_pause(params))
+                    self._spawn(self._dispatch_pause(params))
                 elif method == "Fetch.authRequired":
                     rid = params.get("requestId")
                     if not rid:
@@ -296,12 +324,7 @@ class _RouteController:
                         }
                     else:
                         resp = {"response": "Default"}
-                    asyncio.create_task(
-                        self.tab.send(
-                            "Fetch.continueWithAuth",
-                            {"requestId": rid, "authChallengeResponse": resp},
-                        )
-                    )
+                    self._spawn(self._continue_auth(str(rid), resp))
         finally:
             if self._stream is not None:
                 self._stream.close()
@@ -526,12 +549,25 @@ class HarRecorder:
         self._pending: Dict[str, Dict[str, Any]] = {}
         self.entries: List[Dict[str, Any]] = []
         self._task: Optional[asyncio.Task[None]] = None
+        self._fetching: int = 0
 
     def start(self) -> None:
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._loop())
 
+    async def flush(self, timeout_ms: int = 400) -> None:
+        """Briefly drain buffered CDP network events and in-flight response body fetches."""
+        if self._task is None or self._task.done():
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_ms / 1000.0
+        # Always give the event loop one short tick so already-queued CDP events are dequeued
+        await asyncio.sleep(0.02)
+        while (self._pending or self._fetching > 0) and loop.time() < deadline:
+            await asyncio.sleep(0.015)
+
     async def stop(self) -> None:
+        await self.flush()
         self._stream.close()
         if self._task is not None:
             self._task.cancel()
@@ -591,6 +627,7 @@ class HarRecorder:
                     body_text = ""
                     body_encoding = None
                     if self._include_bodies:
+                        self._fetching += 1
                         try:
                             res = await self._tab.send("Network.getResponseBody", {"requestId": rid})
                             body_text = str(res.get("body") or "")
@@ -598,8 +635,15 @@ class HarRecorder:
                                 body_encoding = "base64"
                         except Exception:
                             pass
+                        finally:
+                            self._fetching -= 1
+                    fallback_size = (
+                        (len(body_text) * 3) // 4
+                        if body_encoding == "base64"
+                        else len(body_text.encode("utf-8"))
+                    )
                     content: Dict[str, Any] = {
-                        "size": int(params.get("encodedDataLength") or len(body_text)),
+                        "size": int(params.get("encodedDataLength") or fallback_size),
                         "mimeType": rec.get("mime_type", ""),
                         "text": body_text,
                     }
@@ -643,7 +687,7 @@ class HarRecorder:
         return {
             "log": {
                 "version": "1.2",
-                "creator": {"name": "best-driver", "version": "0.4.0"},
+                "creator": {"name": "best-driver", "version": "0.4.1"},
                 "entries": list(self.entries),
             }
         }
@@ -744,10 +788,12 @@ async def export_har(
 ) -> Dict[str, Any]:
     """Export recorded HAR 1.2 dictionary (and optionally write to `path`)."""
     rec = _HAR_RECORDERS.get(tab.session_id)
+    if rec is not None:
+        await rec.flush()
     har = (
         rec.to_har()
         if rec is not None
-        else {"log": {"version": "1.2", "creator": {"name": "best-driver", "version": "0.4.0"}, "entries": []}}
+        else {"log": {"version": "1.2", "creator": {"name": "best-driver", "version": "0.4.1"}, "entries": []}}
     )
     if path is not None:
         with open(os.fspath(path), "w", encoding="utf-8") as fh:
@@ -759,7 +805,7 @@ async def stop_har(tab: Any) -> Dict[str, Any]:
     """Stop HAR 1.2 recording on `tab` and return the captured HAR dictionary."""
     rec = _HAR_RECORDERS.pop(tab.session_id, None)
     if rec is None:
-        return {"log": {"version": "1.2", "creator": {"name": "best-driver", "version": "0.4.0"}, "entries": []}}
+        return {"log": {"version": "1.2", "creator": {"name": "best-driver", "version": "0.4.1"}, "entries": []}}
     await rec.stop()
     return rec.to_har()
 

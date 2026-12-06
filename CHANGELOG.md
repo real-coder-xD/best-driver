@@ -2,6 +2,26 @@
 
 All notable changes to `best-driver` are documented in this file.
 
+## [0.4.1] - 2026-12-06
+
+### Fixed
+- **CDP Transport, Concurrency & Target Lifecycle (`src/cdp.rs`, `src/lib.rs`)**:
+  - Fixed per-session `waitingForDebugger` deadlock in `arm_target_once()` when concurrent `asyncio.gather(browser.new_tab(...), ...)` calls raced ahead of `Target.attachedToTarget(waitingForDebugger=true)`.
+  - Replaced `Notify::notify_waiters()` with `tokio::sync::watch` in `CdpConnection` and `PyEventStream`, guarded `call_raw()` against closed sockets, and failed in-flight per-session RPCs immediately on `Target.detachedFromTarget` (preventing 60s hangs on `window.close()`, tab crash, or stream `.close()`).
+  - Eliminated false-positive popups from `browser.new_tab()` and duplicate popup emissions on `<a target="_blank">` (`in_flight_creates` + `emitted_popups`), stopped `auto_attach_task` on WebSocket close, auto-evicted Python route/HAR/tracer controllers on JS `window.close()`, preserved `BrowserContext` scoping in `browser.tabs()`, and extracted `u64` before `f64` in `py_to_value()`.
+- **Chromium Input, Actionability, Navigation & Forms (`src/tab.rs`, `src/input.rs`)**:
+  - Added `ensure_input_active()` (`Page.bringToFront` only when `document.hidden === true`) to prevent 60s Chromium background-tab input stalls without stealing OS focus in active headful windows.
+  - Fixed `tab.back()` / `tab.forward()` hanging for `timeout_ms` on SPA `history.pushState`/`#hash` (`Page.navigatedWithinDocument`) and BFCache restores (`BackForwardCacheRestore`).
+  - Supported Tailwind/Bootstrap `sr-only` hidden checkboxes via visible `<label>` fallback (both Light DOM and Shadow DOM) in `tab.check()`/`uncheck()`, `Element.check()`, and `Locator.check()`, plus `aria-checked="true"` parity.
+  - Normalized Windows CRLF (`\r\n`/`\r` → single `Enter`) and `\t` → `Tab` in `type_text()`, `send_keys()`, and `human_type()`; added `"buttons"` bitmask to `mouse_click()`, `drag()`, and `swipe()`; removed final-point jitter in `swipe_trajectory()`; added `AtomicU64` entropy mixing in `jitter()`; supported `" "` / `"Shift+ "` in `parse_key_chord()`.
+  - Fixed `tab.upload_file(selector, [])` clearing previously selected files (working around Chromium treating empty `DOM.setFileInputFiles` as a canceled picker), upgraded `tab.click_text()` and `tab.wait_for_text()` to pierce Open and Closed Shadow DOM, added post-Bézier re-aim to `click_node()`, fixed `Tab::click()` retry deadline, `set_user_agent()` `;q=` stripping, `wait_for_response()` `base64_encoded` flag, `set_cookies()` `None` optional fields, `wait_for_download()` close wakeup + `receivedBytes`, `opacity === 0` visibility checks, and non-finite `scroll_by()` validation.
+- **Cross-Origin OOPIF Iframes & Semantic Locators (`src/tab.rs`, `src/locator.rs`, `python/best_driver/locator.py`)**:
+  - Fixed `screenshot()` and element `screenshot()` on cross-origin OOPIF iframes by delegating `Page.captureScreenshot` to the top-level target with accumulated frame + scroll offsets, guarded `iframe.close()` with `ValueError`, and detached OOPIF sessions on drop.
+  - Added `role:`, `label:`, and `text=:` to mixed comma child locators, closed Shadow DOM `label:`/`label=:` and explicit `role=` support, `getRootNode()` Shadow DOM ID lookups, `div>button` direct-child combinator and quoted `]` parsing, chained `Locator` node deduplication, and iframe-targeted `Locator.press_key()`.
+- **Network, Proxy Auth, HAR, Events, Tracing, Cleanup, TLS & Stealth (`python/best_driver/*.py`, `src/evasion.js`, `src/evasion_noise.js`)**:
+  - Fixed proxy passwords containing `@` (`_split_proxy_creds`), restored proxy auth on last `unroute()`, held strong refs to in-flight route tasks, flushed `HarRecorder` synchronously in `stop_har()`/`export_har()`, serialized `Runtime.enable`/`disable` refcounting with per-session locks, handled `ConsoleStream(types="warn")` and sync `close()` cleanup, and eliminated stored XSS in `render_trace_html()`.
+  - Fixed Linux `/proc/<pid>/cmdline` space preservation and Windows staging idempotency in `cleanup.py`, RFC 6265 host-only/IP/IPv6 cookies in `tls.py`, real `instanceof PermissionStatus`, `PluginArray`/`MimeTypeArray` iterators, OS-matched `speechSynthesis` voices, `outerWidth` clamping, and `getImageData` argument forwarding in stealth scripts.
+
 ## [0.4.0] - 2026-11-26
 
 ### Added

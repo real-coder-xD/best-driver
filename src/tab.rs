@@ -11,7 +11,8 @@ use crate::cdp::{CdpSession, SessionEventRx};
 use crate::error::{DriverError, DriverResult};
 use crate::input::{bezier_trajectory, jitter, parse_key_chord, swipe_trajectory};
 use crate::locator::{
-    child_sel_all_fn, child_sel_fn, find_pierced_backend_node_ids, js_str, sel_all_expr, sel_expr,
+    child_sel_all_fn, child_sel_fn, find_pierced_backend_node_ids,
+    find_pierced_text_backend_node_ids, js_str, sel_all_expr, sel_expr, sel_text_expr,
     NODE_META_FN,
 };
 
@@ -25,10 +26,14 @@ pub struct Tab {
     proxy: Option<String>,
     browser_context_id: Option<String>,
     frame_chain: Vec<String>,
+    top_cdp: Option<Arc<CdpSession>>,
+    oopif_ancestors: Vec<(Arc<CdpSession>, String)>,
+    detach_on_drop: bool,
     mouse: StdMutex<(f64, f64)>,
     last_remote_ip: StdMutex<Option<String>>,
     dialog_task: StdMutex<Option<JoinHandle<()>>>,
     auth_task: StdMutex<Option<JoinHandle<()>>>,
+    proxy_auth_creds: StdMutex<Option<(String, String)>>,
 }
 
 impl Drop for Tab {
@@ -39,6 +44,15 @@ impl Drop for Tab {
                     h.abort();
                 }
             }
+        }
+        if self.detach_on_drop {
+            let cdp = Arc::clone(&self.cdp);
+            let sid = self.cdp.session_id.clone();
+            self.rt.spawn(async move {
+                let _ = cdp
+                    .call_browser("Target.detachFromTarget", json!({ "sessionId": sid }))
+                    .await;
+            });
         }
     }
 }
@@ -63,10 +77,14 @@ impl Tab {
             proxy,
             browser_context_id,
             frame_chain: Vec::new(),
+            top_cdp: None,
+            oopif_ancestors: Vec::new(),
+            detach_on_drop: false,
             mouse: StdMutex::new((0.0, 0.0)),
             last_remote_ip: StdMutex::new(None),
             dialog_task: StdMutex::new(None),
             auth_task: StdMutex::new(None),
+            proxy_auth_creds: StdMutex::new(None),
         })
     }
 
@@ -211,7 +229,16 @@ impl Tab {
         let entry_id = entries[idx as usize].get("id").and_then(|v| v.as_i64()).unwrap_or(0);
         let mut rx = self.cdp.subscribe();
         self.cdp.call("Page.navigateToHistoryEntry", json!({ "entryId": entry_id })).await?;
-        self.wait_events(&mut rx, "load", timeout_ms).await?;
+        // Same-document SPA `pushState`/`#hash` fires `Page.navigatedWithinDocument` and BFCache
+        // restores fire `Page.frameNavigated(type="BackForwardCacheRestore")`, never `Page.loadEventFired`.
+        let _ = CdpSession::wait_until(&mut rx, timeout_ms, |m, p| {
+            self.record_remote_ip(m, p);
+            m == "Page.loadEventFired"
+                || m == "Page.navigatedWithinDocument"
+                || (m == "Page.frameNavigated"
+                    && p.get("type").and_then(|v| v.as_str()) == Some("BackForwardCacheRestore"))
+        })
+        .await;
         Ok(true)
     }
 
@@ -228,9 +255,9 @@ impl Tab {
     }
 
     pub async fn close(&self) -> DriverResult<()> {
-        if !self.frame_chain.is_empty() {
+        if !self.frame_chain.is_empty() || self.top_cdp.is_some() {
             return Err(DriverError::InvalidInput(
-                "Không thể gọi close() trên handle in-process iframe; hãy đóng tab chứa iframe".to_string(),
+                "Không thể gọi close() trên handle iframe; hãy đóng tab chứa iframe".to_string(),
             ));
         }
         for slot in [&self.dialog_task, &self.auth_task] {
@@ -490,7 +517,7 @@ impl Tab {
         let expr = if visible {
             format!(
                 "(() => {{ const el = {}; if (!el) return false; const s = getComputedStyle(el); \
-                 return s.visibility !== 'hidden' && s.display !== 'none' && el.getClientRects().length > 0; }})()",
+                 return s.visibility !== 'hidden' && s.display !== 'none' && parseFloat(s.opacity) !== 0 && el.getClientRects().length > 0; }})()",
                 sel_expr(selector)
             )
         } else {
@@ -526,7 +553,7 @@ impl Tab {
     pub async fn wait_for_hidden(&self, selector: &str, timeout_ms: u64) -> DriverResult<()> {
         let expr = format!(
             "(() => {{ const el = {}; if (!el) return true; const s = getComputedStyle(el); \
-             return s.visibility === 'hidden' || s.display === 'none' || el.getClientRects().length === 0; }})()",
+             return s.visibility === 'hidden' || s.display === 'none' || parseFloat(s.opacity) === 0 || el.getClientRects().length === 0; }})()",
             sel_expr(selector)
         );
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -556,11 +583,43 @@ impl Tab {
     }
 
     pub async fn wait_for_text(&self, text: &str, timeout_ms: u64) -> DriverResult<()> {
-        let expr = format!("document.body && document.body.innerText.includes({})", js_str(text));
-        self.wait_for_function(&expr, timeout_ms, 150)
-            .await
-            .map(|_| ())
-            .map_err(|_| DriverError::Timeout(format!("Chờ văn bản '{}' quá {}ms", text, timeout_ms)))
+        let expr = format!(
+            "(() => {{ \
+                const needle = {}; \
+                if (document.body && document.body.innerText && document.body.innerText.includes(needle)) return true; \
+                const walk = (root) => {{ \
+                    if (!root) return false; \
+                    for (const el of root.querySelectorAll('*')) {{ \
+                        const sr = el.shadowRoot; \
+                        if (sr) {{ \
+                            if ((sr.textContent || '').includes(needle)) return true; \
+                            if (walk(sr)) return true; \
+                        }} \
+                    }} \
+                    return false; \
+                }}; \
+                return walk(document); \
+            }})()",
+            js_str(text)
+        );
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            if self.evaluate(&expr).await.ok() == Some(Value::Bool(true)) {
+                return Ok(());
+            }
+            if let Ok(ids) = self.pierce_find_text_ids(text, false).await {
+                if !ids.is_empty() {
+                    return Ok(());
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(DriverError::Timeout(format!(
+                    "Chờ văn bản '{}' quá {}ms",
+                    text, timeout_ms
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     pub async fn wait_for_url(&self, contains: &str, timeout_ms: u64) -> DriverResult<String> {
@@ -633,8 +692,27 @@ impl Tab {
         Ok((x + ox, y + oy))
     }
 
+    /// Activates the tab via `Page.bringToFront` ONLY when it is a background tab (`document.hidden === true`),
+    /// preventing Chromium's 60s `Input.dispatchMouseEvent` / `Input.dispatchKeyEvent` compositor stall
+    /// without stealing OS window focus during normal single-tab `headless=False` runs.
+    async fn ensure_input_active(&self) {
+        if let Ok(res) = self
+            .cdp
+            .call(
+                "Runtime.evaluate",
+                json!({ "expression": "document.hidden === true", "returnByValue": true }),
+            )
+            .await
+        {
+            if res.pointer("/result/value") == Some(&Value::Bool(true)) {
+                let _ = self.cdp.call("Page.bringToFront", json!({})).await;
+            }
+        }
+    }
+
     /// Moves the cursor along a biological cubic Bézier curve with speed easing and micro-tremors.
     pub async fn mouse_move(&self, x: f64, y: f64) -> DriverResult<()> {
+        self.ensure_input_active().await;
         let (sx, sy) = *self.mouse.lock().map_err(|e| DriverError::Connection(e.to_string()))?;
         let points = bezier_trajectory(sx, sy, x, y);
         for (bx, by, base_sleep) in points {
@@ -650,15 +728,24 @@ impl Tab {
     }
 
     pub async fn mouse_click(&self, x: f64, y: f64, button: &str, click_count: i64) -> DriverResult<()> {
+        self.ensure_input_active().await;
         self.mouse_move(x, y).await?;
         tokio::time::sleep(jitter(40, 60)).await;
+        let buttons_mask: i64 = match button {
+            "left" => 1,
+            "right" => 2,
+            "middle" => 4,
+            "back" => 8,
+            "forward" => 16,
+            _ => 1,
+        };
         for n in 1..=click_count {
             self.cdp.call("Input.dispatchMouseEvent", json!({
-                "type": "mousePressed", "button": button, "clickCount": n, "x": x, "y": y
+                "type": "mousePressed", "button": button, "buttons": buttons_mask, "clickCount": n, "x": x, "y": y
             })).await?;
             tokio::time::sleep(jitter(50, 50)).await;
             self.cdp.call("Input.dispatchMouseEvent", json!({
-                "type": "mouseReleased", "button": button, "clickCount": n, "x": x, "y": y
+                "type": "mouseReleased", "button": button, "buttons": 0, "clickCount": n, "x": x, "y": y
             })).await?;
             if n < click_count {
                 tokio::time::sleep(jitter(60, 40)).await;
@@ -761,6 +848,16 @@ impl Tab {
                                         }
                                     }
                                 } else {
+                                    if let Some(reason) = res2.get("reason").and_then(|v| v.as_str()) {
+                                        last_reason = reason.to_string();
+                                    }
+                                    if Instant::now() >= deadline {
+                                        return Err(DriverError::Timeout(format!(
+                                            "Chờ phần tử '{}' sẵn sàng để click quá {}ms (trạng thái cuối: {})",
+                                            selector, timeout_ms, last_reason
+                                        )));
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(80)).await;
                                     continue;
                                 }
                             }
@@ -798,26 +895,78 @@ impl Tab {
         }
     }
 
-    /// Finds the deepest visible element (including inside Shadow DOM) whose text matches `text` and clicks it.
+    /// Finds the deepest visible element (including open & closed Shadow DOM) whose text matches `text`,
+    /// verifies full actionability, and clicks it cleanly.
     pub async fn click_text(&self, text: &str, exact: bool, timeout_ms: u64) -> DriverResult<()> {
-        let finder = format!(
-            "(() => {{ const t = {}.trim().toLowerCase(); const exact = {}; let best = null; \
-             function walk(root) {{ \
-               for (const el of root.querySelectorAll('*')) {{ \
-                 if (el.shadowRoot) walk(el.shadowRoot); \
-                 if (el.getClientRects().length === 0) continue; \
-                 const s = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().toLowerCase(); \
-                 if (exact ? s === t : s.includes(t)) {{ if (!best || best.contains(el)) best = el; }} \
-               }} \
-             }} \
-             walk(document.body || document); return best; }})()",
-            js_str(text), exact
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let probe_expr = format!(
+            "(async () => {{ {} const el = {}; return await __bdCheckActionable(el, false); }})()",
+            Self::ACTIONABILITY_HELPER_JS,
+            sel_text_expr(text, exact)
         );
-        self.wait_for_function(&format!("{} !== null", finder), timeout_ms, 150)
-            .await
-            .map_err(|_| DriverError::Timeout(format!("Tìm phần tử chứa văn bản '{}' quá {}ms", text, timeout_ms)))?;
-        let (x, y) = self.element_center(&finder, text).await?;
-        self.mouse_click(x, y, "left", 1).await
+        let mut last_reason = String::from("not-found");
+        loop {
+            if let Ok(res) = self.evaluate(&probe_expr).await {
+                if res.get("ok") == Some(&Value::Bool(true)) {
+                    let (ox, oy) = self.frame_viewport_offset().await;
+                    if let Some((x, y)) = Self::jittered_center(&res) {
+                        let (mut fx, mut fy) = (x + ox, y + oy);
+                        self.mouse_move(fx, fy).await?;
+                        if let Ok(res2) = self.evaluate(&probe_expr).await {
+                            if res2.get("ok") == Some(&Value::Bool(true)) {
+                                if let Some((nx, ny)) = Self::jittered_center(&res2) {
+                                    let (ox2, oy2) = self.frame_viewport_offset().await;
+                                    if (nx + ox2 - fx).abs() > 3.0 || (ny + oy2 - fy).abs() > 3.0 {
+                                        fx = nx + ox2;
+                                        fy = ny + oy2;
+                                        self.mouse_move(fx, fy).await?;
+                                    }
+                                }
+                            } else {
+                                if let Some(reason) = res2.get("reason").and_then(|v| v.as_str()) {
+                                    last_reason = reason.to_string();
+                                }
+                                if Instant::now() >= deadline {
+                                    return Err(DriverError::Timeout(format!(
+                                        "Tìm phần tử chứa văn bản '{}' quá {}ms (trạng thái cuối: {})",
+                                        text, timeout_ms, last_reason
+                                    )));
+                                }
+                                tokio::time::sleep(Duration::from_millis(80)).await;
+                                continue;
+                            }
+                        }
+                        return self.mouse_click(fx, fy, "left", 1).await;
+                    }
+                }
+                let found = res.get("found") == Some(&Value::Bool(true));
+                if let Some(reason) = res.get("reason").and_then(|v| v.as_str()) {
+                    last_reason = reason.to_string();
+                }
+                if !found {
+                    if let Ok(ids) = self.pierce_find_text_ids(text, exact).await {
+                        for nid in ids {
+                            if self.click_node(nid, "left", 1, false).await.is_ok() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            } else if let Ok(ids) = self.pierce_find_text_ids(text, exact).await {
+                for nid in ids {
+                    if self.click_node(nid, "left", 1, false).await.is_ok() {
+                        return Ok(());
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(DriverError::Timeout(format!(
+                    "Tìm phần tử chứa văn bản '{}' quá {}ms (trạng thái cuối: {})",
+                    text, timeout_ms, last_reason
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
     }
 
     async fn selector_center(&self, selector: &str) -> DriverResult<(f64, f64)> {
@@ -846,7 +995,7 @@ impl Tab {
         let (fx, fy) = self.selector_center(from_selector).await?;
         self.mouse_move(fx, fy).await?;
         self.cdp.call("Input.dispatchMouseEvent", json!({
-            "type": "mousePressed", "button": "left", "clickCount": 1, "x": fx, "y": fy
+            "type": "mousePressed", "button": "left", "buttons": 1, "clickCount": 1, "x": fx, "y": fy
         })).await?;
         let (tx, ty) = self.selector_center(to_selector).await?;
         let steps = 15;
@@ -859,7 +1008,7 @@ impl Tab {
             tokio::time::sleep(jitter(12, 10)).await;
         }
         self.cdp.call("Input.dispatchMouseEvent", json!({
-            "type": "mouseReleased", "button": "left", "clickCount": 1, "x": tx, "y": ty
+            "type": "mouseReleased", "button": "left", "buttons": 0, "clickCount": 1, "x": tx, "y": ty
         })).await?;
         *self.mouse.lock().map_err(|e| DriverError::Connection(e.to_string()))? = (tx, ty);
         Ok(())
@@ -870,20 +1019,20 @@ impl Tab {
         self.mouse_move(x1, y1).await?;
         tokio::time::sleep(jitter(60, 40)).await;
         self.cdp.call("Input.dispatchMouseEvent", json!({
-            "type": "mousePressed", "button": "left", "clickCount": 1, "x": x1, "y": y1
+            "type": "mousePressed", "button": "left", "buttons": 1, "clickCount": 1, "x": x1, "y": y1
         })).await?;
         tokio::time::sleep(jitter(50, 30)).await;
 
         for (cx, cy) in swipe_trajectory(x1, y1, x2, y2) {
             self.cdp.call("Input.dispatchMouseEvent", json!({
-                "type": "mouseMoved", "buttons": 1, "x": cx, "y": cy
+                "type": "mouseMoved", "button": "left", "buttons": 1, "x": cx, "y": cy
             })).await?;
             tokio::time::sleep(jitter(8, 8)).await;
         }
 
         tokio::time::sleep(jitter(40, 30)).await;
         self.cdp.call("Input.dispatchMouseEvent", json!({
-            "type": "mouseReleased", "button": "left", "clickCount": 1, "x": x2, "y": y2
+            "type": "mouseReleased", "button": "left", "buttons": 0, "clickCount": 1, "x": x2, "y": y2
         })).await?;
         *self.mouse.lock().map_err(|e| DriverError::Connection(e.to_string()))? = (x2, y2);
         Ok(())
@@ -929,9 +1078,15 @@ impl Tab {
     }
 
     pub async fn type_text(&self, text: &str, delay_ms: u64) -> DriverResult<()> {
-        for ch in text.chars() {
+        self.ensure_input_active().await;
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        for ch in normalized.chars() {
             if ch == '\n' {
                 self.press_key("Enter").await?;
+                continue;
+            }
+            if ch == '\t' {
+                self.press_key("Tab").await?;
                 continue;
             }
             let s = ch.to_string();
@@ -955,10 +1110,17 @@ impl Tab {
     }
 
     async fn type_human_focused(&self, text: &str) -> DriverResult<()> {
-        for (i, ch) in text.chars().enumerate() {
+        self.ensure_input_active().await;
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        for (i, ch) in normalized.chars().enumerate() {
             if ch == '\n' {
                 self.press_key("Enter").await?;
                 tokio::time::sleep(jitter(120, 100)).await;
+                continue;
+            }
+            if ch == '\t' {
+                self.press_key("Tab").await?;
+                tokio::time::sleep(jitter(90, 70)).await;
                 continue;
             }
             let s = ch.to_string();
@@ -990,11 +1152,13 @@ impl Tab {
     }
 
     pub async fn fill(&self, selector: &str, text: &str, timeout_ms: u64) -> DriverResult<()> {
+        self.ensure_input_active().await;
         self.clear(selector, timeout_ms).await?;
         self.cdp.call("Input.insertText", json!({ "text": text })).await.map(|_| ())
     }
 
     pub async fn press_key(&self, key: &str) -> DriverResult<()> {
+        self.ensure_input_active().await;
         let chord = parse_key_chord(key)
             .ok_or_else(|| DriverError::InvalidInput(format!("Phím hoặc tổ hợp phím không hỗ trợ: {}", key)))?;
 
@@ -1171,7 +1335,6 @@ impl Tab {
             let (x, y) = self.node_center(backend_node_id).await?;
             return self.mouse_click(x, y, button, click_count).await;
         }
-        let (ox, oy) = self.frame_viewport_offset().await;
         let fn_decl = format!(
             "async function(force) {{ {} return await __bdCheckActionable(this, force); }}",
             Self::ACTIONABILITY_HELPER_JS
@@ -1186,9 +1349,32 @@ impl Tab {
                 backend_node_id, reason
             )));
         }
+        let (ox, oy) = self.frame_viewport_offset().await;
         let (x, y) = Self::jittered_center(&res)
             .ok_or_else(|| DriverError::NotFound(format!("backendNodeId={} không hiển thị", backend_node_id)))?;
-        self.mouse_click(x + ox, y + oy, button, click_count).await
+        let (mut fx, mut fy) = (x + ox, y + oy);
+        self.mouse_move(fx, fy).await?;
+
+        // Post-Bézier re-verify so layout shifts during cursor travel never cause blind clicks
+        let res2 = self
+            .call_on_node(backend_node_id, &fn_decl, vec![json!({ "value": false })])
+            .await?;
+        if res2.get("ok") != Some(&Value::Bool(true)) {
+            let reason = res2.get("reason").and_then(|v| v.as_str()).unwrap_or("not-actionable");
+            return Err(DriverError::NotFound(format!(
+                "backendNodeId={} chưa sẵn sàng để click ({})",
+                backend_node_id, reason
+            )));
+        }
+        if let Some((nx, ny)) = Self::jittered_center(&res2) {
+            let (ox2, oy2) = self.frame_viewport_offset().await;
+            if (nx + ox2 - fx).abs() > 3.0 || (ny + oy2 - fy).abs() > 3.0 {
+                fx = nx + ox2;
+                fy = ny + oy2;
+                self.mouse_move(fx, fy).await?;
+            }
+        }
+        self.mouse_click(fx, fy, button, click_count).await
     }
 
     pub async fn hover_node(&self, backend_node_id: i64) -> DriverResult<()> {
@@ -1216,6 +1402,7 @@ impl Tab {
     }
 
     pub async fn fill_node(&self, backend_node_id: i64, text: &str) -> DriverResult<()> {
+        self.ensure_input_active().await;
         self.clear_node(backend_node_id).await?;
         self.cdp.call("Input.insertText", json!({ "text": text })).await.map(|_| ())
     }
@@ -1288,11 +1475,67 @@ impl Tab {
         Ok(v == Value::Bool(true))
     }
 
+    async fn associated_label_center(&self, backend_node_id: i64) -> DriverResult<(f64, f64)> {
+        let (ox, oy) = self.frame_viewport_offset().await;
+        let pos = self
+            .call_on_node(
+                backend_node_id,
+                "function() { \
+                    const root = this.getRootNode ? this.getRootNode() : document; \
+                    const isVis = (el) => { \
+                        if (!el || !el.isConnected) return false; \
+                        const s = getComputedStyle(el); \
+                        if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0) return false; \
+                        const r = el.getBoundingClientRect(); \
+                        return r.width > 0 && r.height > 0; \
+                    }; \
+                    const candidates = []; \
+                    if (this.labels && this.labels.length) candidates.push(...Array.from(this.labels)); \
+                    const closest = this.closest ? this.closest('label') : null; \
+                    if (closest && !candidates.includes(closest)) candidates.push(closest); \
+                    if (this.id && root && typeof root.querySelector === 'function') { \
+                        const q = 'label[for=\"' + CSS.escape(this.id) + '\"]'; \
+                        const byFor = root.querySelector(q); \
+                        if (byFor && !candidates.includes(byFor)) candidates.push(byFor); \
+                    } \
+                    const lb = candidates.find(isVis); \
+                    if (!lb) return null; \
+                    lb.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); \
+                    const r = lb.getBoundingClientRect(); \
+                    if (r.width === 0 || r.height === 0) return null; \
+                    return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }; \
+                }",
+                vec![],
+            )
+            .await?;
+        let (x, y) = Self::jittered_center(&pos)
+            .ok_or_else(|| DriverError::NotFound(format!("Không tìm thấy <label> hiển thị cho node {}", backend_node_id)))?;
+        Ok((x + ox, y + oy))
+    }
+
     pub async fn check_node(&self, backend_node_id: i64, checked: bool) -> DriverResult<()> {
-        if self.is_checked_node(backend_node_id).await? != checked {
-            self.click_node(backend_node_id, "left", 1, false).await?;
+        if self.is_checked_node(backend_node_id).await? == checked {
+            return Ok(());
         }
-        Ok(())
+        if !self.is_enabled_node(backend_node_id).await? {
+            return Err(DriverError::NotFound(format!(
+                "backendNodeId={} chưa sẵn sàng để click (disabled)",
+                backend_node_id
+            )));
+        }
+        match self.click_node(backend_node_id, "left", 1, false).await {
+            Ok(()) => Ok(()),
+            Err(click_err) => {
+                // Support Tailwind/Bootstrap `sr-only` hidden checkboxes controlled via a visible `<label>`
+                if let Ok((lx, ly)) = self.associated_label_center(backend_node_id).await {
+                    self.mouse_click(lx, ly, "left", 1).await?;
+                    if self.is_checked_node(backend_node_id).await.unwrap_or(!checked) == checked {
+                        return Ok(());
+                    }
+                }
+                Err(click_err)
+            }
+        }
     }
 
     pub async fn select_option_node(&self, backend_node_id: i64, value: &str) -> DriverResult<()> {
@@ -1318,29 +1561,131 @@ impl Tab {
         Ok(())
     }
 
+    /// Helper to resolve an iframe owner element's content-box viewport origin `(x, y)` and size `(w, h)` on `session`.
+    async fn owner_content_rect(session: &Arc<CdpSession>, frame_id: &str) -> Option<(f64, f64, f64, f64)> {
+        let owner = session.call("DOM.getFrameOwner", json!({ "frameId": frame_id })).await.ok()?;
+        let nid = owner.get("backendNodeId").and_then(|v| v.as_i64())?;
+        let resolved = session.call("DOM.resolveNode", json!({ "backendNodeId": nid })).await.ok()?;
+        let oid = resolved.pointer("/object/objectId").and_then(|v| v.as_str())?;
+        let res = session
+            .call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": oid,
+                    "functionDeclaration": "function() { \
+                        this.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' }); \
+                        const r = this.getBoundingClientRect(); \
+                        const s = getComputedStyle(this); \
+                        const bl = parseFloat(s.borderLeftWidth) || 0; \
+                        const bt = parseFloat(s.borderTopWidth) || 0; \
+                        const pl = parseFloat(s.paddingLeft) || 0; \
+                        const pt = parseFloat(s.paddingTop) || 0; \
+                        const br = parseFloat(s.borderRightWidth) || 0; \
+                        const bb = parseFloat(s.borderBottomWidth) || 0; \
+                        const pr = parseFloat(s.paddingRight) || 0; \
+                        const pb = parseFloat(s.paddingBottom) || 0; \
+                        return { x: r.left + bl + pl, y: r.top + bt + pt, w: Math.max(0, r.width - bl - br - pl - pr), h: Math.max(0, r.height - bt - bb - pt - pb) }; \
+                    }",
+                    "returnByValue": true
+                }),
+            )
+            .await;
+        let _ = session.call("Runtime.releaseObject", json!({ "objectId": oid })).await;
+        let rect = res.ok()?.pointer("/result/value")?.clone();
+        Some((
+            rect.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            rect.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            rect.get("w").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            rect.get("h").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        ))
+    }
+
+    fn capture_session(&self) -> &Arc<CdpSession> {
+        self.top_cdp.as_ref().unwrap_or(&self.cdp)
+    }
+
+    async fn top_scroll_offset(&self) -> (f64, f64) {
+        let Ok(res) = self
+            .capture_session()
+            .call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "({ x: window.scrollX || 0, y: window.scrollY || 0 })",
+                    "returnByValue": true
+                }),
+            )
+            .await
+        else {
+            return (0.0, 0.0);
+        };
+        let x = res.pointer("/result/value/x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let y = res.pointer("/result/value/y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        (x, y)
+    }
+
+    /// Accumulates viewport offsets across both cross-origin OOPIF ancestors and in-process `frame_chain`.
+    async fn full_frame_offset_and_size(&self) -> (f64, f64, f64, f64) {
+        let mut ox = 0.0;
+        let mut oy = 0.0;
+        let mut last_w = 0.0;
+        let mut last_h = 0.0;
+        for (sess, fid) in &self.oopif_ancestors {
+            if let Some((x, y, w, h)) = Self::owner_content_rect(sess, fid).await {
+                ox += x;
+                oy += y;
+                last_w = w;
+                last_h = h;
+            }
+        }
+        for fid in &self.frame_chain {
+            if let Some((x, y, w, h)) = Self::owner_content_rect(&self.cdp, fid).await {
+                ox += x;
+                oy += y;
+                last_w = w;
+                last_h = h;
+            }
+        }
+        (ox, oy, last_w, last_h)
+    }
+
     pub async fn screenshot_node(&self, backend_node_id: i64, file_path: Option<String>) -> DriverResult<Vec<u8>> {
-        let (ox, oy) = self.frame_viewport_offset().await;
-        let r = self.call_on_node(
-            backend_node_id,
+        let in_frame = !self.frame_chain.is_empty() || self.top_cdp.is_some();
+        let (ox, oy, _, _) = if in_frame {
+            self.full_frame_offset_and_size().await
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
+        let (tsx, tsy) = if in_frame {
+            self.top_scroll_offset().await
+        } else {
+            (0.0, 0.0)
+        };
+        let js = if in_frame {
+            "function() { \
+                this.scrollIntoView({ block: 'center', behavior: 'instant' }); \
+                const b = this.getBoundingClientRect(); \
+                return { x: b.left, y: b.top, width: b.width, height: b.height }; \
+            }"
+        } else {
             "function() { \
                 this.scrollIntoView({ block: 'center', behavior: 'instant' }); \
                 const b = this.getBoundingClientRect(); \
                 return { x: b.left + scrollX, y: b.top + scrollY, width: b.width, height: b.height }; \
-            }",
-            vec![],
-        ).await?;
+            }"
+        };
+        let r = self.call_on_node(backend_node_id, js, vec![]).await?;
         let mut clip = r
             .as_object()
             .cloned()
             .ok_or_else(|| DriverError::NotFound("Không lấy được kích thước phần tử".to_string()))?;
-        if ox != 0.0 || oy != 0.0 {
-            let x = clip.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) + ox;
-            let y = clip.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) + oy;
+        if in_frame {
+            let x = clip.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) + ox + tsx;
+            let y = clip.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) + oy + tsy;
             clip.insert("x".into(), json!(x));
             clip.insert("y".into(), json!(y));
         }
         clip.insert("scale".into(), json!(1));
-        let res = self.cdp.call("Page.captureScreenshot", json!({
+        let res = self.capture_session().call("Page.captureScreenshot", json!({
             "format": "png",
             "clip": Value::Object(clip),
             "captureBeyondViewport": true
@@ -1390,6 +1735,33 @@ impl Tab {
             return Ok(Vec::new());
         };
         Ok(find_pierced_backend_node_ids(root, query))
+    }
+
+    /// Walks the CDP pierced DOM tree for literal text (supporting `#shadow-root (closed)` without comma-splitting).
+    async fn pierce_find_text_ids(&self, text: &str, exact: bool) -> DriverResult<Vec<i64>> {
+        if let Some(fid) = self.frame_id() {
+            let owner = self.cdp.call("DOM.getFrameOwner", json!({ "frameId": fid })).await?;
+            let Some(owner_nid) = owner.get("backendNodeId").and_then(|v| v.as_i64()) else {
+                return Ok(Vec::new());
+            };
+            let desc = self.cdp.call("DOM.describeNode", json!({
+                "backendNodeId": owner_nid,
+                "depth": -1,
+                "pierce": true
+            })).await?;
+            let Some(doc) = desc.pointer("/node/contentDocument") else {
+                return Ok(Vec::new());
+            };
+            return Ok(find_pierced_text_backend_node_ids(doc, text, exact));
+        }
+        let doc = self.cdp.call("DOM.getDocument", json!({
+            "depth": -1,
+            "pierce": true
+        })).await?;
+        let Some(root) = doc.get("root") else {
+            return Ok(Vec::new());
+        };
+        Ok(find_pierced_text_backend_node_ids(root, text, exact))
     }
 
     pub async fn ele(&self, query: &str, timeout_ms: u64) -> DriverResult<Option<(i64, Value)>> {
@@ -1569,13 +1941,26 @@ impl Tab {
                     .await?;
                 if let Some(sid) = attached.get("sessionId").and_then(|v| v.as_str()) {
                     let child_session = self.cdp.connection().session(sid.to_string());
-                    return Tab::new(
-                        fid,
+                    let mut child_tab = Tab::new(
+                        fid.clone(),
                         child_session,
                         self.proxy.clone(),
                         self.browser_context_id.clone(),
                     )
-                    .await;
+                    .await?;
+                    let mut anc = self.oopif_ancestors.clone();
+                    for parent_fid in &self.frame_chain {
+                        anc.push((Arc::clone(&self.cdp), parent_fid.clone()));
+                    }
+                    anc.push((Arc::clone(&self.cdp), fid));
+                    child_tab.top_cdp = Some(
+                        self.top_cdp
+                            .clone()
+                            .unwrap_or_else(|| Arc::clone(&self.cdp)),
+                    );
+                    child_tab.oopif_ancestors = anc;
+                    child_tab.detach_on_drop = true;
+                    return Ok(child_tab);
                 }
             }
         }
@@ -1590,10 +1975,14 @@ impl Tab {
             proxy: self.proxy.clone(),
             browser_context_id: self.browser_context_id.clone(),
             frame_chain: chain,
+            top_cdp: self.top_cdp.clone(),
+            oopif_ancestors: self.oopif_ancestors.clone(),
+            detach_on_drop: false,
             mouse: StdMutex::new((0.0, 0.0)),
             last_remote_ip: StdMutex::new(None),
             dialog_task: StdMutex::new(None),
             auth_task: StdMutex::new(None),
+            proxy_auth_creds: StdMutex::new(None),
         })
     }
 
@@ -1661,6 +2050,9 @@ impl Tab {
             }
             match tokio::time::timeout(remaining, rx.recv()).await {
                 Ok(Ok(ev)) => {
+                    if ev.method == "_internal.wsClosed" {
+                        return Err(DriverError::Connection("Kết nối CDP đã đóng trong khi chờ tải file".to_string()));
+                    }
                     if ev.method == "Browser.downloadWillBegin" || ev.method == "Page.downloadWillBegin" {
                         guid = ev.params.get("guid").and_then(|v| v.as_str()).unwrap_or_default().to_string();
                         url = ev.params.get("url").and_then(|v| v.as_str()).unwrap_or_default().to_string();
@@ -1686,6 +2078,7 @@ impl Tab {
         }
 
         let mut total_bytes: f64 = 0.0;
+        let mut received_bytes: f64 = 0.0;
         let mut final_state = String::new();
         while Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1694,11 +2087,19 @@ impl Tab {
             }
             match tokio::time::timeout(remaining, rx.recv()).await {
                 Ok(Ok(ev)) => {
+                    if ev.method == "_internal.wsClosed" {
+                        return Err(DriverError::Connection("Kết nối CDP đã đóng trong khi tải file".to_string()));
+                    }
                     if (ev.method == "Browser.downloadProgress" || ev.method == "Page.downloadProgress")
                         && ev.params.get("guid").and_then(|v| v.as_str()) == Some(guid.as_str())
                     {
                         if let Some(tb) = ev.params.get("totalBytes").and_then(|v| v.as_f64()) {
-                            total_bytes = tb;
+                            if tb > 0.0 {
+                                total_bytes = tb;
+                            }
+                        }
+                        if let Some(rb) = ev.params.get("receivedBytes").and_then(|v| v.as_f64()) {
+                            received_bytes = rb;
                         }
                         if let Some(st) = ev.params.get("state").and_then(|v| v.as_str()) {
                             if st == "completed" || st == "canceled" {
@@ -1723,13 +2124,14 @@ impl Tab {
             )));
         }
 
+        let final_bytes = if total_bytes > 0.0 { total_bytes } else { received_bytes };
         let full_path = Path::new(&abs_dir).join(&filename).to_string_lossy().to_string();
         Ok(json!({
             "guid": guid,
             "url": url,
             "filename": filename,
             "path": full_path,
-            "total_bytes": total_bytes as u64,
+            "total_bytes": final_bytes.max(0.0) as u64,
             "state": final_state
         }))
     }
@@ -1759,31 +2161,36 @@ impl Tab {
     }
 
     pub async fn set_checked(&self, selector: &str, checked: bool, timeout_ms: u64) -> DriverResult<()> {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         self.wait_for_selector(selector, timeout_ms, false).await?;
-        let cur = self
-            .evaluate(&format!(
-                "(() => {{ const el = {}; return el ? (el.checked === true) : null; }})()",
-                sel_expr(selector)
-            ))
-            .await?;
-        if cur.is_null() {
-            if let Some(&nid) = self.pierce_find_ids(selector).await.unwrap_or_default().first() {
-                return self.check_node(nid, checked).await;
+        loop {
+            let mut nid_opt: Option<i64> = None;
+            if let Ok(res) = self.eval_raw(&sel_expr(selector), false).await {
+                if let Some(oid) = res.pointer("/result/objectId").and_then(|v| v.as_str()) {
+                    if let Ok(desc) = self.cdp.call("DOM.describeNode", json!({ "objectId": oid })).await {
+                        nid_opt = desc.pointer("/node/backendNodeId").and_then(|v| v.as_i64());
+                    }
+                    self.release_object(oid).await;
+                }
             }
-            return Err(DriverError::NotFound(selector.to_string()));
-        }
-        if cur == Value::Bool(checked) {
-            return Ok(());
-        }
-        if self.element_center(&sel_expr(selector), selector).await.is_ok() {
-            self.click(selector, "left", 1, timeout_ms, false).await
-        } else {
-            let label = format!(
-                "(() => {{ const el = {}; return el.closest('label') || (el.id && document.querySelector('label[for=\"' + CSS.escape(el.id) + '\"]')) || el.parentElement; }})()",
-                sel_expr(selector)
-            );
-            let (x, y) = self.element_center(&label, selector).await?;
-            self.mouse_click(x, y, "left", 1).await
+            if nid_opt.is_none() {
+                nid_opt = self.pierce_find_ids(selector).await.unwrap_or_default().into_iter().next();
+            }
+            let last_err = if let Some(nid) = nid_opt {
+                match self.check_node(nid, checked).await {
+                    Ok(()) => return Ok(()),
+                    Err(e) => e.to_string(),
+                }
+            } else {
+                format!("Không tìm thấy '{}'", selector)
+            };
+            if Instant::now() >= deadline {
+                return Err(DriverError::Timeout(format!(
+                    "Chờ thiết lập trạng thái checkbox '{}' quá {}ms ({})",
+                    selector, timeout_ms, last_err
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
         }
     }
 
@@ -1795,17 +2202,45 @@ impl Tab {
                 .map_err(|e| DriverError::Io(format!("File không tồn tại '{}': {}", f, e)))?;
             abs.push(p.to_string_lossy().trim_start_matches(r"\\?\").to_string());
         }
+        const CLEAR_FILE_INPUT_FN: &str = "function() { \
+            const had = Boolean(this.files && this.files.length > 0); \
+            this.value = ''; \
+            if (this.files && this.files.length > 0) { \
+                try { this.files = new DataTransfer().files; } catch (e) {} \
+            } \
+            if (had) { \
+                this.dispatchEvent(new Event('input', { bubbles: true })); \
+                this.dispatchEvent(new Event('change', { bubbles: true })); \
+            } \
+        }";
         if let Ok(res) = self.eval_raw(&sel_expr(selector), false).await {
             if let Some(object_id) = res.pointer("/result/objectId").and_then(|v| v.as_str()) {
-                let out = self
-                    .cdp
-                    .call("DOM.setFileInputFiles", json!({ "files": abs, "objectId": object_id }))
-                    .await;
+                let out = if abs.is_empty() {
+                    // Chromium treats `DOM.setFileInputFiles({ files: [] })` as a cancelled picker dialog
+                    // and leaves previous files intact; clear via DOM `value = ''` + synthetic events instead.
+                    self.cdp
+                        .call(
+                            "Runtime.callFunctionOn",
+                            json!({
+                                "objectId": object_id,
+                                "functionDeclaration": CLEAR_FILE_INPUT_FN,
+                                "returnByValue": true
+                            }),
+                        )
+                        .await
+                } else {
+                    self.cdp
+                        .call("DOM.setFileInputFiles", json!({ "files": abs, "objectId": object_id }))
+                        .await
+                };
                 self.release_object(object_id).await;
                 return out.map(|_| ());
             }
         }
         if let Some(&nid) = self.pierce_find_ids(selector).await.unwrap_or_default().first() {
+            if abs.is_empty() {
+                return self.call_on_node(nid, CLEAR_FILE_INPUT_FN, vec![]).await.map(|_| ());
+            }
             return self
                 .cdp
                 .call("DOM.setFileInputFiles", json!({ "files": abs, "backendNodeId": nid }))
@@ -1818,6 +2253,10 @@ impl Tab {
     // ───────────────────────────── Scrolling ─────────────────────────────
 
     pub async fn scroll_by(&self, dx: f64, dy: f64) -> DriverResult<()> {
+        if !dx.is_finite() || !dy.is_finite() {
+            return Err(DriverError::InvalidInput("Toạ độ cuộn dx/dy phải là số hữu hạn".to_string()));
+        }
+        self.ensure_input_active().await;
         let vp = self.evaluate("({ w: innerWidth, h: innerHeight })").await?;
         let cx = vp.get("w").and_then(|v| v.as_f64()).unwrap_or(800.0) / 2.0;
         let cy = vp.get("h").and_then(|v| v.as_f64()).unwrap_or(600.0) / 2.0;
@@ -1897,7 +2336,18 @@ impl Tab {
     ) -> DriverResult<()> {
         let mut p = Map::new();
         p.insert("userAgent".into(), json!(ua));
-        if let Some(l) = accept_language { p.insert("acceptLanguage".into(), json!(l)); }
+        if let Some(l) = accept_language {
+            // CDP `acceptLanguage` expects comma-separated language tags without `;q=` weights
+            // (Chromium appends `;q=0.9` itself; passing `;q=` produces malformed `fr;q=0.9;q=0.9`).
+            let clean_lang: Vec<&str> = l
+                .split(',')
+                .map(|tok| tok.split(';').next().unwrap_or("").trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !clean_lang.is_empty() {
+                p.insert("acceptLanguage".into(), json!(clean_lang.join(",")));
+            }
+        }
         if let Some(pl) = platform { p.insert("platform".into(), json!(pl)); }
         self.cdp.call("Network.setUserAgentOverride", Value::Object(p)).await.map(|_| ())
     }
@@ -2154,18 +2604,17 @@ impl Tab {
         let (body_val, base64_encoded) = match self.cdp.call("Network.getResponseBody", json!({ "requestId": req_id })).await {
             Ok(res) => {
                 let is_b64 = res.get("base64Encoded").and_then(|v| v.as_bool()).unwrap_or(false);
-                let body = match res.get("body").and_then(|v| v.as_str()) {
+                match res.get("body").and_then(|v| v.as_str()) {
                     Some(raw) if is_b64 => match BASE64_STANDARD.decode(raw) {
                         Ok(bytes) => match String::from_utf8(bytes) {
-                            Ok(utf8) => Value::String(utf8),
-                            Err(_) => Value::String(raw.to_string()),
+                            Ok(utf8) => (Value::String(utf8), false),
+                            Err(_) => (Value::String(raw.to_string()), true),
                         },
-                        Err(_) => Value::String(raw.to_string()),
+                        Err(_) => (Value::String(raw.to_string()), true),
                     },
-                    Some(raw) => Value::String(raw.to_string()),
-                    None => Value::Null,
-                };
-                (body, is_b64)
+                    Some(raw) => (Value::String(raw.to_string()), false),
+                    None => (Value::Null, false),
+                }
             }
             Err(_) => (Value::Null, false),
         };
@@ -2181,6 +2630,9 @@ impl Tab {
     }
 
     pub async fn enable_proxy_auth(&self, username: String, password: String) -> DriverResult<()> {
+        if let Ok(mut g) = self.proxy_auth_creds.lock() {
+            *g = Some((username.clone(), password.clone()));
+        }
         let mut rx = self.cdp.subscribe();
         self.cdp.call("Fetch.enable", json!({
             "patterns": [{ "urlPattern": "*" }],
@@ -2233,6 +2685,14 @@ impl Tab {
                 h.abort();
             }
         }
+    }
+
+    pub async fn restore_proxy_auth(&self) -> DriverResult<()> {
+        let creds = self.proxy_auth_creds.lock().ok().and_then(|g| g.clone());
+        if let Some((u, p)) = creds {
+            self.enable_proxy_auth(u, p).await?;
+        }
+        Ok(())
     }
 
     pub async fn add_init_script(&self, source: &str) -> DriverResult<String> {
@@ -2508,6 +2968,9 @@ impl Tab {
             let mut m = Map::new();
             for k in KEEP {
                 if let Some(v) = obj.get(k) {
+                    if v.is_null() {
+                        continue;
+                    }
                     if matches!(k, "url" | "domain" | "path" | "sameSite") {
                         if let Some(s) = v.as_str() {
                             let trimmed = s.trim();
@@ -2524,8 +2987,6 @@ impl Tab {
                                 m.insert(k.to_string(), json!(norm));
                                 continue;
                             }
-                        } else if v.is_null() {
-                            continue;
                         }
                     }
                     m.insert(k.to_string(), v.clone());
@@ -2734,42 +3195,79 @@ impl Tab {
 
         if let Some(sel) = selector {
             self.wait_for_selector(sel, 10000, true).await?;
-            let (ox, oy) = self.frame_viewport_offset().await;
-            let mut r = self.evaluate(&format!(
-                "(() => {{ const el = {}; if (!el) return null; \
-                 el.scrollIntoView({{ block: 'center', behavior: 'instant' }}); \
-                 const r = el.getBoundingClientRect(); \
-                 return {{ x: r.left + scrollX, y: r.top + scrollY, width: r.width, height: r.height }}; }})()",
-                sel_expr(sel)
-            )).await?;
+            let in_frame = !self.frame_chain.is_empty() || self.top_cdp.is_some();
+            let (ox, oy, _, _) = if in_frame {
+                self.full_frame_offset_and_size().await
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+            let (tsx, tsy) = if in_frame {
+                self.top_scroll_offset().await
+            } else {
+                (0.0, 0.0)
+            };
+            let rect_expr = if in_frame {
+                format!(
+                    "(() => {{ const el = {}; if (!el) return null; \
+                     el.scrollIntoView({{ block: 'center', behavior: 'instant' }}); \
+                     const r = el.getBoundingClientRect(); \
+                     return {{ x: r.left, y: r.top, width: r.width, height: r.height }}; }})()",
+                    sel_expr(sel)
+                )
+            } else {
+                format!(
+                    "(() => {{ const el = {}; if (!el) return null; \
+                     el.scrollIntoView({{ block: 'center', behavior: 'instant' }}); \
+                     const r = el.getBoundingClientRect(); \
+                     return {{ x: r.left + scrollX, y: r.top + scrollY, width: r.width, height: r.height }}; }})()",
+                    sel_expr(sel)
+                )
+            };
+            let mut r = self.evaluate(&rect_expr).await?;
             if r.is_null() {
                 if let Some(&nid) = self.pierce_find_ids(sel).await.unwrap_or_default().first() {
-                    r = self.call_on_node(
-                        nid,
+                    let node_js = if in_frame {
+                        "function() { \
+                            this.scrollIntoView({ block: 'center', behavior: 'instant' }); \
+                            const b = this.getBoundingClientRect(); \
+                            return { x: b.left, y: b.top, width: b.width, height: b.height }; \
+                        }"
+                    } else {
                         "function() { \
                             this.scrollIntoView({ block: 'center', behavior: 'instant' }); \
                             const b = this.getBoundingClientRect(); \
                             return { x: b.left + scrollX, y: b.top + scrollY, width: b.width, height: b.height }; \
-                        }",
-                        vec![],
-                    ).await?;
+                        }"
+                    };
+                    r = self.call_on_node(nid, node_js, vec![]).await?;
                 }
             }
             let mut clip = r
                 .as_object()
                 .cloned()
                 .ok_or_else(|| DriverError::NotFound("Không lấy được kích thước phần tử".to_string()))?;
-            if ox != 0.0 || oy != 0.0 {
-                let x = clip.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) + ox;
-                let y = clip.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) + oy;
+            if in_frame {
+                let x = clip.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) + ox + tsx;
+                let y = clip.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) + oy + tsy;
                 clip.insert("x".into(), json!(x));
                 clip.insert("y".into(), json!(y));
             }
             clip.insert("scale".into(), json!(1));
             p.insert("clip".into(), Value::Object(clip));
             p.insert("captureBeyondViewport".into(), json!(true));
+        } else if self.top_cdp.is_some() {
+            // Capture the OOPIF's bounding box on the top-level target (Chromium forbids Page.captureScreenshot on iframe targets)
+            let (ox, oy, w, h) = self.full_frame_offset_and_size().await;
+            let (tsx, tsy) = self.top_scroll_offset().await;
+            if w > 0.0 && h > 0.0 {
+                p.insert(
+                    "clip".into(),
+                    json!({ "x": ox + tsx, "y": oy + tsy, "width": w, "height": h, "scale": 1 }),
+                );
+                p.insert("captureBeyondViewport".into(), json!(true));
+            }
         } else if full_page {
-            let m = self.cdp.call("Page.getLayoutMetrics", json!({})).await?;
+            let m = self.capture_session().call("Page.getLayoutMetrics", json!({})).await?;
             let size = m.get("cssContentSize").or_else(|| m.get("contentSize")).cloned().unwrap_or(Value::Null);
             let w = size.get("width").and_then(|v| v.as_f64()).unwrap_or(1280.0).ceil();
             let h = size.get("height").and_then(|v| v.as_f64()).unwrap_or(800.0).ceil();
@@ -2777,7 +3275,7 @@ impl Tab {
             p.insert("captureBeyondViewport".into(), json!(true));
         }
 
-        let res = self.cdp.call("Page.captureScreenshot", Value::Object(p)).await?;
+        let res = self.capture_session().call("Page.captureScreenshot", Value::Object(p)).await?;
         let b64 = res
             .get("data")
             .and_then(|v| v.as_str())

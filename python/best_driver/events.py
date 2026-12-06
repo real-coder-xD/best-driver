@@ -15,32 +15,57 @@ import time
 from typing import Any, Dict, Iterable, List, Optional, Set
 
 _RUNTIME_REFS: Dict[str, int] = {}
+_RUNTIME_LOCKS: Dict[str, asyncio.Lock] = {}
+
+
+def _get_runtime_lock(sid: str) -> asyncio.Lock:
+    lock = _RUNTIME_LOCKS.get(sid)
+    if lock is None:
+        lock = asyncio.Lock()
+        _RUNTIME_LOCKS[sid] = lock
+    return lock
 
 
 async def _acquire_runtime(tab: Any) -> None:
     sid = tab.session_id
-    count = _RUNTIME_REFS.get(sid, 0)
-    _RUNTIME_REFS[sid] = count + 1
-    if count == 0:
-        await tab.send("Runtime.enable", {})
+    async with _get_runtime_lock(sid):
+        count = _RUNTIME_REFS.get(sid, 0)
+        if count == 0:
+            await tab.send("Runtime.enable", {})
+        _RUNTIME_REFS[sid] = count + 1
 
 
 async def _release_runtime(tab: Any) -> None:
     sid = tab.session_id
-    count = _RUNTIME_REFS.get(sid, 0)
-    if count <= 1:
-        _RUNTIME_REFS.pop(sid, None)
-        if count == 1:
-            try:
-                await tab.send("Runtime.disable", {})
-            except Exception:
-                pass
-    else:
-        _RUNTIME_REFS[sid] = count - 1
+    async with _get_runtime_lock(sid):
+        count = _RUNTIME_REFS.get(sid, 0)
+        if count <= 1:
+            _RUNTIME_REFS.pop(sid, None)
+            if count == 1:
+                try:
+                    await tab.send("Runtime.disable", {})
+                except Exception:
+                    pass
+        else:
+            _RUNTIME_REFS[sid] = count - 1
+
+
+def _schedule_release_runtime(tab: Any) -> None:
+    try:
+        loop = asyncio.get_running_loop()
+        loop.create_task(_release_runtime(tab))
+    except RuntimeError:
+        sid = tab.session_id
+        count = _RUNTIME_REFS.get(sid, 0)
+        if count <= 1:
+            _RUNTIME_REFS.pop(sid, None)
+        else:
+            _RUNTIME_REFS[sid] = count - 1
 
 
 def _evict_runtime_ref(session_id: str) -> None:
     _RUNTIME_REFS.pop(session_id, None)
+    _RUNTIME_LOCKS.pop(session_id, None)
 
 
 def _format_remote_object(obj: Dict[str, Any]) -> str:
@@ -113,17 +138,24 @@ class ConsoleStream:
 
     def __init__(self, tab: Any, types: Optional[Iterable[str]] = None) -> None:
         self._tab = tab
-        self._types: Optional[Set[str]] = (
-            {str(t).lower() for t in types} if types is not None else None
-        )
+        if types is None:
+            self._types: Optional[Set[str]] = None
+        else:
+            raw_types = [types] if isinstance(types, str) else list(types)
+            norm: Set[str] = set()
+            for t in raw_types:
+                low = str(t).lower()
+                # CDP Runtime.consoleAPICalled reports console.warn() as type="warning"
+                norm.add("warning" if low == "warn" else low)
+            self._types = norm
         self._stream = tab._event_stream(["Runtime.consoleAPICalled"])
         self._acquired = False
         self._closed = False
 
     async def _ensure_started(self) -> None:
         if not self._acquired and not self._closed:
-            self._acquired = True
             await _acquire_runtime(self._tab)
+            self._acquired = True
 
     async def next(self, timeout_ms: Optional[int] = None) -> Optional[ConsoleMessage]:
         await self._ensure_started()
@@ -146,6 +178,9 @@ class ConsoleStream:
     def close(self) -> None:
         self._closed = True
         self._stream.close()
+        if self._acquired:
+            self._acquired = False
+            _schedule_release_runtime(self._tab)
 
     async def aclose(self) -> None:
         self._closed = True
@@ -183,8 +218,8 @@ class PageErrorStream:
 
     async def _ensure_started(self) -> None:
         if not self._acquired and not self._closed:
-            self._acquired = True
             await _acquire_runtime(self._tab)
+            self._acquired = True
 
     async def next(self, timeout_ms: Optional[int] = None) -> Optional[PageError]:
         await self._ensure_started()
@@ -196,6 +231,9 @@ class PageErrorStream:
     def close(self) -> None:
         self._closed = True
         self._stream.close()
+        if self._acquired:
+            self._acquired = False
+            _schedule_release_runtime(self._tab)
 
     async def aclose(self) -> None:
         self._closed = True
@@ -261,17 +299,31 @@ class PopupStream:
     def __init__(self, tab: Any) -> None:
         self._tab = tab
         self._stream = tab._popup_event_stream()
+        self._seen_targets: Set[str] = set()
 
     async def next(self, timeout_ms: Optional[int] = None) -> Optional[Any]:
-        ev = await self._stream.next(timeout_ms)
-        if not ev:
-            return None
-        info = (ev.get("params") or {}).get("targetInfo") or {}
-        tid = info.get("targetId")
-        if not tid:
-            return None
-        ctx_id = info.get("browserContextId") or self._tab.context_id
-        return await self._tab._attach_target(str(tid), ctx_id)
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout_ms is None else loop.time() + timeout_ms / 1000.0
+        while True:
+            rem_ms: Optional[int] = None
+            if deadline is not None:
+                left = deadline - loop.time()
+                if left <= 0:
+                    return None
+                rem_ms = max(1, int(left * 1000))
+            ev = await self._stream.next(rem_ms)
+            if not ev:
+                return None
+            info = (ev.get("params") or {}).get("targetInfo") or {}
+            tid = info.get("targetId")
+            if not tid:
+                continue
+            tid_s = str(tid)
+            if tid_s in self._seen_targets:
+                continue
+            self._seen_targets.add(tid_s)
+            ctx_id = info.get("browserContextId") or self._tab.context_id
+            return await self._tab._attach_target(tid_s, ctx_id)
 
     def close(self) -> None:
         self._stream.close()

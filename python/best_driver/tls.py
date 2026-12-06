@@ -11,6 +11,7 @@ BoringSSL session:
 
 from __future__ import annotations
 
+import ipaddress
 from typing import TYPE_CHECKING, Any, Literal, Union, overload
 
 if TYPE_CHECKING:
@@ -81,17 +82,28 @@ async def from_tab(tab: Any, async_mode: bool = True, **kwargs: Any) -> Any:
             if not isinstance(c, dict) or "name" not in c or "value" not in c:
                 continue
             name, val = str(c["name"]), str(c["value"])
-            dom = str(c.get("domain") or "").lstrip(".")
+            raw_dom = str(c.get("domain") or "").strip()
+            dom = raw_dom.lstrip(".")
             path = str(c.get("path") or "/")
             if not dom:
                 continue
-            parts = [f"{name}={val}", f"Domain={dom}", f"Path={path}"]
+            is_ip = False
+            try:
+                ipaddress.ip_address(dom.strip("[]"))
+                is_ip = True
+            except ValueError:
+                pass
+            parts = [f"{name}={val}", f"Path={path}"]
+            # RFC 6265: only emit Domain= for domain-scoped cookies (leading dot) and never for IP addresses
+            if raw_dom.startswith(".") and not is_ip:
+                parts.append(f"Domain={dom}")
             if c.get("secure"):
                 parts.append("Secure")
             if c.get("httpOnly"):
                 parts.append("HttpOnly")
             scheme = "https" if c.get("secure", True) else "http"
-            rust_core.add_raw_cookie("; ".join(parts), f"{scheme}://{dom}{path}")
+            host_url = f"[{dom}]" if (":" in dom and not dom.startswith("[")) else dom
+            rust_core.add_raw_cookie("; ".join(parts), f"{scheme}://{host_url}{path}")
     else:
         session.load_storage_state(state)
 

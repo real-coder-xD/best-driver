@@ -119,6 +119,30 @@ fn strip_label_prefix(s: &str) -> Option<(&str, bool)> {
     }
 }
 
+/// Single-pass unescaper for `\"`, `\'`, and `\\` inside quoted locator arguments.
+fn unescape_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                match next {
+                    '"' | '\'' | '\\' => out.push(next),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+            } else {
+                out.push('\\');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Parses `role:button`, `role:button[name="Submit"]`, or `role:button[name="Submit" exact]`
 fn parse_role_query(s: &str) -> Option<(String, Option<String>, bool)> {
     let rest = s.strip_prefix("role:")?.trim();
@@ -131,8 +155,16 @@ fn parse_role_query(s: &str) -> Option<(String, Option<String>, bool)> {
         let mut exact = false;
         let mut inner_clean = inner;
         if let Some(before) = inner_clean.strip_suffix("exact") {
-            exact = true;
-            inner_clean = before.trim();
+            let trimmed_before = before.trim_end();
+            // Only treat trailing `exact` as flag when separated by whitespace or closing quote
+            if !trimmed_before.is_empty()
+                && (before.len() != trimmed_before.len()
+                    || trimmed_before.ends_with('"')
+                    || trimmed_before.ends_with('\''))
+            {
+                exact = true;
+                inner_clean = trimmed_before;
+            }
         }
         let name = if let Some((_, val)) = inner_clean.split_once('=') {
             let v = val.trim();
@@ -141,7 +173,7 @@ fn parse_role_query(s: &str) -> Option<(String, Option<String>, bool)> {
                 .and_then(|x| x.strip_suffix('"'))
                 .or_else(|| v.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')))
                 .unwrap_or(v);
-            Some(unquoted.replace("\\\"", "\"").replace("\\\\", "\\"))
+            Some(unescape_quoted(unquoted))
         } else {
             None
         };
@@ -164,7 +196,18 @@ fn branch_to_css(b: &str) -> Option<String> {
     }
 }
 
-const SEMANTIC_JS_HELPERS: &str = r#"
+macro_rules! semantic_js_helpers {
+    () => {
+        r#"
+function __bdById(el, id) {
+    const root = el.getRootNode ? el.getRootNode() : null;
+    if (root && typeof root.getElementById === 'function') {
+        const hit = root.getElementById(id);
+        if (hit) return hit;
+    }
+    const doc = el.ownerDocument || document;
+    return doc && typeof doc.getElementById === 'function' ? doc.getElementById(id) : null;
+}
 function __bdImplicitRole(el) {
     const explicit = (el.getAttribute && el.getAttribute('role') || '').trim().toLowerCase();
     if (explicit) return explicit;
@@ -203,13 +246,12 @@ function __bdImplicitRole(el) {
     return '';
 }
 function __bdAccName(el) {
-    const doc = el.ownerDocument || document;
     const al = el.getAttribute && el.getAttribute('aria-label');
     if (al) return al.trim();
     const lb = el.getAttribute && el.getAttribute('aria-labelledby');
     if (lb) {
         const txt = lb.split(/\s+/).map(id => {
-            const ref = doc.getElementById(id);
+            const ref = __bdById(el, id);
             return ref ? (ref.innerText || ref.textContent || '').trim() : '';
         }).filter(Boolean).join(' ').trim();
         if (txt) return txt;
@@ -265,7 +307,7 @@ function __bdMatchLabelAll(rootNode, wantLabel, exact) {
                     if (el.control) add(el.control);
                     else {
                         const forId = el.getAttribute('for');
-                        const target = forId ? (root.getElementById ? root.getElementById(forId) : document.getElementById(forId)) : el.querySelector('input,textarea,select');
+                        const target = forId ? __bdById(el, forId) : el.querySelector('input,textarea,select');
                         if (target) add(target);
                     }
                 }
@@ -279,7 +321,35 @@ function __bdMatchLabelAll(rootNode, wantLabel, exact) {
     if (rootNode.shadowRoot) walk(rootNode.shadowRoot);
     return out;
 }
-"#;
+"#
+    };
+}
+
+const SEMANTIC_JS_HELPERS: &str = semantic_js_helpers!();
+
+/// Builds a JS expression locating the deepest visible element (including open Shadow DOM) matching `text`.
+pub fn sel_text_expr(txt: &str, exact: bool) -> String {
+    format!(
+        "(() => {{ \
+            const target = {}.trim().toLowerCase(); const exact = {}; \
+            let best = null; \
+            function walk(root) {{ \
+                for (const el of root.querySelectorAll('*')) {{ \
+                    if (el.shadowRoot) walk(el.shadowRoot); \
+                    if (el.getClientRects().length === 0) continue; \
+                    const c = (el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || '').trim().toLowerCase(); \
+                    if (exact ? c === target : c.includes(target)) {{ \
+                        if (!best || best.contains(el)) best = el; \
+                    }} \
+                }} \
+            }} \
+            walk(document); \
+            return best; \
+        }})()",
+        js_str(txt),
+        exact
+    )
+}
 
 fn sel_single_expr(s: &str) -> String {
     if is_xpath(s) {
@@ -310,25 +380,7 @@ fn sel_single_expr(s: &str) -> String {
             exact
         )
     } else if let Some((txt, exact)) = strip_text_prefix(s) {
-        format!(
-            "(() => {{ \
-                const target = {}.trim().toLowerCase(); const exact = {}; \
-                let best = null; \
-                function walk(root) {{ \
-                    for (const el of root.querySelectorAll('*')) {{ \
-                        if (el.shadowRoot) walk(el.shadowRoot); \
-                        if (el.getClientRects().length === 0) continue; \
-                        const c = (el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || '').trim().toLowerCase(); \
-                        if (exact ? c === target : c.includes(target)) {{ \
-                            if (!best || best.contains(el)) best = el; \
-                        }} \
-                    }} \
-                }} \
-                walk(document); \
-                return best; \
-            }})()",
-            js_str(txt), exact
-        )
+        sel_text_expr(txt, exact)
     } else {
         let css_sel = branch_to_css(s).unwrap_or_else(|| s.to_string());
         format!(
@@ -506,8 +558,10 @@ const CHILD_CSS_ONE_FN: &str = "function(sel) { \
     return this.shadowRoot ? queryDeep(this.shadowRoot, sel) : null; \
 }";
 
-const CHILD_MIXED_ONE_FN: &str = "function(branches) { \
-    const self = this; \
+const CHILD_MIXED_ONE_FN: &str = concat!(
+    "function(branches) { ",
+    semantic_js_helpers!(),
+    "const self = this; \
     function queryDeep(root, q) { \
         try { const d = root.querySelector(q); if (d) return d; } catch (_) {} \
         for (const c of root.querySelectorAll('*')) { \
@@ -521,15 +575,21 @@ const CHILD_MIXED_ONE_FN: &str = "function(branches) { \
                 const r = document.evaluate(b.v, self, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null); \
                 const el = r.singleNodeValue; \
                 if (el && el.nodeType === 1) return el; \
+            } else if (b.k === 'role') { \
+                const arr = __bdMatchRoleAll(self, b.role, b.name ?? null, !!b.exact); \
+                if (arr.length) return arr[0]; \
+            } else if (b.k === 'label') { \
+                const arr = __bdMatchLabelAll(self, b.v, !!b.exact); \
+                if (arr.length) return arr[0]; \
             } else if (b.k === 'text') { \
-                const target = b.v.trim().toLowerCase(); \
+                const target = b.v.trim().toLowerCase(); const exact = !!b.exact; \
                 let best = null; \
                 const walk = (root) => { \
                     for (const el of root.querySelectorAll('*')) { \
                         if (el.shadowRoot) walk(el.shadowRoot); \
                         if (el.getClientRects().length === 0) continue; \
                         const c = (el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || '').trim().toLowerCase(); \
-                        if (c.includes(target)) { if (!best || best.contains(el)) best = el; } \
+                        if (exact ? c === target : c.includes(target)) { if (!best || best.contains(el)) best = el; } \
                     } \
                 }; \
                 walk(self); \
@@ -542,7 +602,8 @@ const CHILD_MIXED_ONE_FN: &str = "function(branches) { \
         } catch (_) {} \
     } \
     return null; \
-}";
+}"
+);
 
 const CHILD_XPATH_ALL_FN: &str = "function(xp) { \
     const snap = document.evaluate(xp, this, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null); \
@@ -583,8 +644,10 @@ const CHILD_CSS_ALL_FN: &str = "function(sel) { \
     return list; \
 }";
 
-const CHILD_MIXED_ALL_FN: &str = "function(branches) { \
-    const self = this; \
+const CHILD_MIXED_ALL_FN: &str = concat!(
+    "function(branches) { ",
+    semantic_js_helpers!(),
+    "const self = this; \
     const out = []; \
     const seen = new Set(); \
     const add = (el) => { if (el && !seen.has(el)) { seen.add(el); out.push(el); } }; \
@@ -600,14 +663,18 @@ const CHILD_MIXED_ALL_FN: &str = "function(branches) { \
                     const el = snap.snapshotItem(i); \
                     if (el && el.nodeType === 1) add(el); \
                 } \
+            } else if (b.k === 'role') { \
+                for (const el of __bdMatchRoleAll(self, b.role, b.name ?? null, !!b.exact)) add(el); \
+            } else if (b.k === 'label') { \
+                for (const el of __bdMatchLabelAll(self, b.v, !!b.exact)) add(el); \
             } else if (b.k === 'text') { \
-                const target = b.v.trim().toLowerCase(); \
+                const target = b.v.trim().toLowerCase(); const exact = !!b.exact; \
                 const walk = (root) => { \
                     for (const el of root.querySelectorAll('*')) { \
                         if (el.shadowRoot) walk(el.shadowRoot); \
                         if (el.getClientRects().length === 0) continue; \
                         const c = (el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || '').trim().toLowerCase(); \
-                        if (c.includes(target)) add(el); \
+                        if (exact ? c === target : c.includes(target)) add(el); \
                     } \
                 }; \
                 walk(self); \
@@ -619,110 +686,22 @@ const CHILD_MIXED_ALL_FN: &str = "function(branches) { \
         } catch (_) {} \
     } \
     return out; \
-}";
+}"
+);
 
-const CHILD_ROLE_ONE_FN: &str = r#"function(spec) {
-    function __bdImplicitRole(el) {
-        const explicit = (el.getAttribute && el.getAttribute('role') || '').trim().toLowerCase();
-        if (explicit) return explicit;
-        const tag = (el.tagName || '').toLowerCase();
-        if (tag === 'button') return 'button';
-        if ((tag === 'a' || tag === 'area') && el.hasAttribute('href')) return 'link';
-        if (tag === 'textarea') return 'textbox';
-        if (tag === 'select') return el.multiple || (el.size && el.size > 1) ? 'listbox' : 'combobox';
-        if (tag === 'img') return 'img';
-        if (tag === 'li') return 'listitem';
-        if (tag === 'ul' || tag === 'ol') return 'list';
-        if (tag === 'nav') return 'navigation';
-        if (tag === 'main') return 'main';
-        if (tag === 'form') return 'form';
-        if (tag === 'dialog') return 'dialog';
-        if (tag === 'table') return 'table';
-        if (tag === 'tr') return 'row';
-        if (tag === 'td') return 'cell';
-        if (tag === 'th') return 'columnheader';
-        if (tag === 'option') return 'option';
-        if (/^h[1-6]$/.test(tag)) return 'heading';
-        if (tag === 'input') {
-            const tp = (el.type || 'text').toLowerCase();
-            if (tp === 'button' || tp === 'submit' || tp === 'reset' || tp === 'image') return 'button';
-            if (tp === 'checkbox') return 'checkbox';
-            if (tp === 'radio') return 'radio';
-            if (tp === 'search') return 'searchbox';
-            if (tp === 'number') return 'spinbutton';
-            if (tp === 'range') return 'slider';
-            if (tp === 'hidden') return '';
-            return 'textbox';
-        }
-        if (el.getAttribute && el.getAttribute('contenteditable') === 'true') return 'textbox';
-        return '';
-    }
-    function __bdAccName(el) {
-        const doc = el.ownerDocument || document;
-        const al = el.getAttribute && el.getAttribute('aria-label');
-        if (al) return al.trim();
-        const lb = el.getAttribute && el.getAttribute('aria-labelledby');
-        if (lb) {
-            const txt = lb.split(/\s+/).map(id => { const r = doc.getElementById(id); return r ? (r.innerText || r.textContent || '').trim() : ''; }).filter(Boolean).join(' ').trim();
-            if (txt) return txt;
-        }
-        if (el.labels && el.labels.length) {
-            const lt = Array.from(el.labels).map(l => (l.innerText || l.textContent || '').trim()).filter(Boolean).join(' ').trim();
-            if (lt) return lt;
-        }
-        const tag = (el.tagName || '').toLowerCase();
-        if (tag === 'input' && (el.type === 'button' || el.type === 'submit' || el.type === 'reset') && el.value) return String(el.value).trim();
-        if (tag === 'img' && el.alt) return el.alt.trim();
-        const inner = (el.innerText || el.textContent || '').trim();
-        if (inner) return inner;
-        return (el.getAttribute && (el.getAttribute('placeholder') || el.getAttribute('title')) || '').trim();
-    }
-    const wantLow = spec.name !== null ? spec.name.trim().toLowerCase() : null;
-    const out = [];
-    function walk(root) {
-        for (const el of root.querySelectorAll('*')) {
-            if (el.shadowRoot) walk(el.shadowRoot);
-            if (__bdImplicitRole(el) !== spec.role) continue;
-            if (wantLow !== null) {
-                const nm = __bdAccName(el).toLowerCase();
-                if (spec.exact ? nm !== wantLow : !nm.includes(wantLow)) continue;
-            }
-            out.push(el);
-        }
-    }
-    walk(this);
-    if (this.shadowRoot) walk(this.shadowRoot);
-    return spec.all ? out : (out[0] || null);
-}"#;
+const CHILD_ROLE_ONE_FN: &str = concat!(
+    "function(spec) { ",
+    semantic_js_helpers!(),
+    "const out = __bdMatchRoleAll(this, spec.role, spec.name ?? null, !!spec.exact); \
+    return spec.all ? out : (out[0] || null); }"
+);
 
-const CHILD_LABEL_FN: &str = r#"function(spec) {
-    const out = [];
-    const seen = new Set();
-    const add = (el) => { if (el && el.nodeType === 1 && !seen.has(el)) { seen.add(el); out.push(el); } };
-    const wantLow = spec.label.trim().toLowerCase();
-    const matchStr = (s) => { const low = (s || '').trim().toLowerCase(); return spec.exact ? low === wantLow : low.includes(wantLow); };
-    function walk(root) {
-        for (const el of root.querySelectorAll('*')) {
-            if (el.shadowRoot) walk(el.shadowRoot);
-            if ((el.tagName || '').toLowerCase() === 'label') {
-                if (matchStr(el.innerText || el.textContent || '')) {
-                    if (el.control) add(el.control);
-                    else {
-                        const forId = el.getAttribute('for');
-                        const target = forId ? (document.getElementById(forId)) : el.querySelector('input,textarea,select');
-                        if (target) add(target);
-                    }
-                }
-            } else {
-                const al = el.getAttribute && el.getAttribute('aria-label');
-                if (al && matchStr(al)) add(el);
-            }
-        }
-    }
-    walk(this);
-    if (this.shadowRoot) walk(this.shadowRoot);
-    return spec.all ? out : (out[0] || null);
-}"#;
+const CHILD_LABEL_FN: &str = concat!(
+    "function(spec) { ",
+    semantic_js_helpers!(),
+    "const out = __bdMatchLabelAll(this, spec.label, !!spec.exact); \
+    return spec.all ? out : (out[0] || null); }"
+);
 
 const CHILD_TEXT_EXACT_FN: &str = r#"function(spec) {
     const target = spec.text.trim().toLowerCase();
@@ -750,8 +729,12 @@ fn encode_mixed_branches(branches: &[&str]) -> serde_json::Value {
         .map(|b| {
             if is_xpath(b) {
                 serde_json::json!({ "k": "xpath", "v": *b })
-            } else if let Some((txt, _)) = strip_text_prefix(b) {
-                serde_json::json!({ "k": "text", "v": txt })
+            } else if let Some((role, name, exact)) = parse_role_query(b) {
+                serde_json::json!({ "k": "role", "role": role, "name": name, "exact": exact })
+            } else if let Some((lbl, exact)) = strip_label_prefix(b) {
+                serde_json::json!({ "k": "label", "v": lbl, "exact": exact })
+            } else if let Some((txt, exact)) = strip_text_prefix(b) {
+                serde_json::json!({ "k": "text", "v": txt, "exact": exact })
             } else {
                 let css = branch_to_css(b).unwrap_or_else(|| (*b).to_string());
                 serde_json::json!({ "k": "css", "v": css })
@@ -935,7 +918,28 @@ fn matches_simple_css(node: &serde_json::Value, sel: &str) -> bool {
             b'[' => {
                 i += 1;
                 let s = i;
-                while i < bytes.len() && bytes[i] != b']' {
+                let mut in_sq = false;
+                let mut in_dq = false;
+                let mut esc = false;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if esc {
+                        esc = false;
+                        i += 1;
+                        continue;
+                    }
+                    if (in_sq || in_dq) && b == b'\\' {
+                        esc = true;
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'\'' && !in_dq {
+                        in_sq = !in_sq;
+                    } else if b == b'"' && !in_sq {
+                        in_dq = !in_dq;
+                    } else if b == b']' && !in_sq && !in_dq {
+                        break;
+                    }
                     i += 1;
                 }
                 if i >= bytes.len() {
@@ -945,26 +949,26 @@ fn matches_simple_css(node: &serde_json::Value, sel: &str) -> bool {
                 i += 1; // skip ']'
                 if let Some((k, v)) = inner.split_once("*=") {
                     let k = k.trim();
-                    let v = v.trim().trim_matches('"').trim_matches('\'');
-                    if !cdp_attr(node, k).map(|a| a.contains(v)).unwrap_or(false) {
+                    let v = unescape_quoted(v.trim().trim_matches('"').trim_matches('\''));
+                    if !cdp_attr(node, k).map(|a| a.contains(v.as_str())).unwrap_or(false) {
                         return false;
                     }
                 } else if let Some((k, v)) = inner.split_once("^=") {
                     let k = k.trim();
-                    let v = v.trim().trim_matches('"').trim_matches('\'');
-                    if !cdp_attr(node, k).map(|a| a.starts_with(v)).unwrap_or(false) {
+                    let v = unescape_quoted(v.trim().trim_matches('"').trim_matches('\''));
+                    if !cdp_attr(node, k).map(|a| a.starts_with(v.as_str())).unwrap_or(false) {
                         return false;
                     }
                 } else if let Some((k, v)) = inner.split_once("$=") {
                     let k = k.trim();
-                    let v = v.trim().trim_matches('"').trim_matches('\'');
-                    if !cdp_attr(node, k).map(|a| a.ends_with(v)).unwrap_or(false) {
+                    let v = unescape_quoted(v.trim().trim_matches('"').trim_matches('\''));
+                    if !cdp_attr(node, k).map(|a| a.ends_with(v.as_str())).unwrap_or(false) {
                         return false;
                     }
                 } else if let Some((k, v)) = inner.split_once('=') {
                     let k = k.trim();
-                    let v = v.trim().trim_matches('"').trim_matches('\'');
-                    if cdp_attr(node, k) != Some(v) {
+                    let v = unescape_quoted(v.trim().trim_matches('"').trim_matches('\''));
+                    if cdp_attr(node, k) != Some(v.as_str()) {
                         return false;
                     }
                 } else if cdp_attr(node, inner).is_none() {
@@ -978,16 +982,18 @@ fn matches_simple_css(node: &serde_json::Value, sel: &str) -> bool {
     matched_any
 }
 
-/// Splits a CSS selector on descendant whitespace while preserving spaces inside `[...]` and quotes.
-fn split_css_descendants(css: &str) -> Vec<&str> {
+/// Splits a CSS selector on descendant whitespace and `>` combinators while preserving spaces inside `[...]` and quotes.
+/// Returns `(simple_selector, direct_child_from_prev)` pairs.
+fn split_css_descendants(css: &str) -> Vec<(&str, bool)> {
     let bytes = css.as_bytes();
-    let mut parts = Vec::new();
+    let mut parts: Vec<(&str, bool)> = Vec::new();
     let mut start = 0usize;
     let mut in_single = false;
     let mut in_double = false;
     let mut escape = false;
     let mut bracket_depth = 0usize;
     let mut paren_depth = 0usize;
+    let mut next_direct = false;
 
     for (i, &b) in bytes.iter().enumerate() {
         if escape {
@@ -1005,12 +1011,21 @@ fn split_css_descendants(css: &str) -> Vec<&str> {
             b']' if !in_single && !in_double => bracket_depth = bracket_depth.saturating_sub(1),
             b'(' if !in_single && !in_double => paren_depth += 1,
             b')' if !in_single && !in_double => paren_depth = paren_depth.saturating_sub(1),
+            b'>' if !in_single && !in_double && bracket_depth == 0 && paren_depth == 0 => {
+                let part = css[start..i].trim();
+                if !part.is_empty() {
+                    parts.push((part, next_direct));
+                }
+                next_direct = true;
+                start = i + 1;
+            }
             b' ' | b'\t' | b'\n' | b'\r'
                 if !in_single && !in_double && bracket_depth == 0 && paren_depth == 0 =>
             {
                 let part = css[start..i].trim();
-                if !part.is_empty() && part != ">" {
-                    parts.push(part);
+                if !part.is_empty() {
+                    parts.push((part, next_direct));
+                    next_direct = false;
                 }
                 start = i + 1;
             }
@@ -1018,8 +1033,8 @@ fn split_css_descendants(css: &str) -> Vec<&str> {
         }
     }
     let tail = css[start..].trim();
-    if !tail.is_empty() && tail != ">" {
-        parts.push(tail);
+    if !tail.is_empty() {
+        parts.push((tail, next_direct));
     }
     parts
 }
@@ -1076,23 +1091,6 @@ fn find_pierced_single_branch(root: &serde_json::Value, s: &str, out: &mut Vec<i
 
     if let Some((want_role, want_name, exact)) = parse_role_query(s) {
         fn cdp_implicit_role(node: &serde_json::Value) -> &'static str {
-            if let Some(r) = cdp_attr(node, "role") {
-                match r.trim().to_ascii_lowercase().as_str() {
-                    "button" => return "button",
-                    "link" => return "link",
-                    "textbox" => return "textbox",
-                    "checkbox" => return "checkbox",
-                    "radio" => return "radio",
-                    "combobox" => return "combobox",
-                    "heading" => return "heading",
-                    "listitem" => return "listitem",
-                    "tab" => return "tab",
-                    "dialog" => return "dialog",
-                    "menuitem" => return "menuitem",
-                    "img" => return "img",
-                    _ => {}
-                }
-            }
             let tag = node
                 .get("localName")
                 .or_else(|| node.get("nodeName"))
@@ -1113,16 +1111,30 @@ fn find_pierced_single_branch(root: &serde_json::Value, s: &str, out: &mut Vec<i
                     "checkbox" => "checkbox",
                     "radio" => "radio",
                     "search" => "searchbox",
+                    "number" => "spinbutton",
+                    "range" => "slider",
                     "hidden" => "",
                     _ => "textbox",
                 },
-                _ => "",
+                _ => {
+                    if cdp_attr(node, "contenteditable") == Some("true") {
+                        "textbox"
+                    } else {
+                        ""
+                    }
+                }
             }
         }
         fn walk_role(node: &serde_json::Value, want_role: &str, want_name: Option<&str>, exact: bool, out: &mut Vec<i64>) {
             if node.get("nodeType").and_then(|v| v.as_i64()) == Some(1) {
-                let explicit = cdp_attr(node, "role").map(|r| r.trim().to_ascii_lowercase());
-                let matched_role = explicit.as_deref() == Some(want_role) || cdp_implicit_role(node) == want_role;
+                let explicit = cdp_attr(node, "role")
+                    .map(|r| r.trim().to_ascii_lowercase())
+                    .filter(|r| !r.is_empty());
+                // Explicit ARIA role overrides the implicit HTML tag role (e.g. role="presentation" suppresses link)
+                let matched_role = match explicit.as_deref() {
+                    Some(exp) => exp == want_role,
+                    None => cdp_implicit_role(node) == want_role,
+                };
                 if matched_role {
                     let name_ok = match want_name {
                         None => true,
@@ -1130,12 +1142,33 @@ fn find_pierced_single_branch(root: &serde_json::Value, s: &str, out: &mut Vec<i
                             let w_low = w.trim().to_lowercase();
                             let mut txt = String::new();
                             cdp_collect_text(node, &mut txt);
+                            let tag = node
+                                .get("localName")
+                                .or_else(|| node.get("nodeName"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let input_btn_val = if tag.eq_ignore_ascii_case("input")
+                                && matches!(
+                                    cdp_attr(node, "type").unwrap_or("").to_ascii_lowercase().as_str(),
+                                    "button" | "submit" | "reset"
+                                )
+                            {
+                                cdp_attr(node, "value")
+                            } else {
+                                None
+                            };
                             let cand = cdp_attr(node, "aria-label")
-                                .or_else(|| cdp_attr(node, "placeholder"))
+                                .or(input_btn_val)
                                 .or_else(|| cdp_attr(node, "alt"))
-                                .or_else(|| cdp_attr(node, "title"))
                                 .map(str::to_string)
-                                .unwrap_or(txt)
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| {
+                                    let t = txt.trim();
+                                    if t.is_empty() { None } else { Some(t.to_string()) }
+                                })
+                                .or_else(|| cdp_attr(node, "placeholder").map(str::to_string))
+                                .or_else(|| cdp_attr(node, "title").map(str::to_string))
+                                .unwrap_or_default()
                                 .trim()
                                 .to_lowercase();
                             if exact { cand == w_low } else { cand.contains(&w_low) }
@@ -1164,49 +1197,150 @@ fn find_pierced_single_branch(root: &serde_json::Value, s: &str, out: &mut Vec<i
         return;
     }
 
-    if strip_label_prefix(s).is_some() {
+    if let Some((want_label, exact)) = strip_label_prefix(s) {
+        let needle = want_label.trim().to_lowercase();
+        fn find_by_id_in_scope(scope: &serde_json::Value, target_id: &str) -> Option<i64> {
+            if scope.get("nodeType").and_then(|v| v.as_i64()) == Some(1)
+                && cdp_attr(scope, "id") == Some(target_id)
+            {
+                return scope.get("backendNodeId").and_then(|v| v.as_i64());
+            }
+            if let Some(children) = scope.get("children").and_then(|v| v.as_array()) {
+                for c in children {
+                    if let Some(id) = find_by_id_in_scope(c, target_id) {
+                        return Some(id);
+                    }
+                }
+            }
+            None
+        }
+        fn find_nested_control(node: &serde_json::Value) -> Option<i64> {
+            if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+                for c in children {
+                    if c.get("nodeType").and_then(|v| v.as_i64()) == Some(1) {
+                        let tag = c
+                            .get("localName")
+                            .or_else(|| c.get("nodeName"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if tag.eq_ignore_ascii_case("input")
+                            || tag.eq_ignore_ascii_case("textarea")
+                            || tag.eq_ignore_ascii_case("select")
+                        {
+                            return c.get("backendNodeId").and_then(|v| v.as_i64());
+                        }
+                    }
+                    if let Some(id) = find_nested_control(c) {
+                        return Some(id);
+                    }
+                }
+            }
+            None
+        }
+        fn walk_label(
+            node: &serde_json::Value,
+            scope: &serde_json::Value,
+            needle: &str,
+            exact: bool,
+            out: &mut Vec<i64>,
+        ) {
+            if node.get("nodeType").and_then(|v| v.as_i64()) == Some(1) {
+                let tag = node
+                    .get("localName")
+                    .or_else(|| node.get("nodeName"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if tag.eq_ignore_ascii_case("label") {
+                    let mut txt = String::new();
+                    cdp_collect_text(node, &mut txt);
+                    let low = txt.trim().to_lowercase();
+                    if if exact { low == needle } else { low.contains(needle) } {
+                        let target_bid = cdp_attr(node, "for")
+                            .and_then(|fid| find_by_id_in_scope(scope, fid))
+                            .or_else(|| find_nested_control(node));
+                        if let Some(bid) = target_bid {
+                            if !out.contains(&bid) {
+                                out.push(bid);
+                            }
+                        }
+                    }
+                } else if let Some(al) = cdp_attr(node, "aria-label") {
+                    let low = al.trim().to_lowercase();
+                    if if exact { low == needle } else { low.contains(needle) } {
+                        if let Some(bid) = node.get("backendNodeId").and_then(|v| v.as_i64()) {
+                            if !out.contains(&bid) {
+                                out.push(bid);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+                for c in children {
+                    walk_label(c, scope, needle, exact, out);
+                }
+            }
+            if let Some(shadows) = node.get("shadowRoots").and_then(|v| v.as_array()) {
+                for sr in shadows {
+                    walk_label(sr, sr, needle, exact, out);
+                }
+            }
+            if let Some(cd) = node.get("contentDocument") {
+                walk_label(cd, cd, needle, exact, out);
+            }
+        }
+        walk_label(root, root, &needle, exact, out);
         return;
     }
 
     let css = branch_to_css(s).unwrap_or_else(|| s.to_string());
 
-    // Support whitespace-separated descendant selectors (preserving quoted spaces inside `[...]`)
+    // Support whitespace-separated descendant and `>` child selectors (preserving quoted spaces inside `[...]`)
     let parts = split_css_descendants(&css);
     if parts.is_empty() {
         return;
     }
 
+    fn match_ancestors(ancestors: &[&serde_json::Value], parts: &[(&str, bool)], part_idx: usize, anc_end: usize) -> bool {
+        let (sel, direct) = parts[part_idx];
+        let _ = sel;
+        if part_idx == 0 {
+            return true;
+        }
+        let parent_sel = parts[part_idx - 1].0;
+        if direct {
+            if anc_end == 0 {
+                return false;
+            }
+            matches_simple_css(ancestors[anc_end - 1], parent_sel)
+                && match_ancestors(ancestors, parts, part_idx - 1, anc_end - 1)
+        } else {
+            for pos in (0..anc_end).rev() {
+                if matches_simple_css(ancestors[pos], parent_sel)
+                    && match_ancestors(ancestors, parts, part_idx - 1, pos)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
     fn walk_css<'a>(
         node: &'a serde_json::Value,
-        parts: &[&str],
+        parts: &[(&str, bool)],
         ancestors: &mut Vec<&'a serde_json::Value>,
         out: &mut Vec<i64>,
     ) {
         let is_elem = node.get("nodeType").and_then(|v| v.as_i64()) == Some(1);
-        if is_elem && matches_simple_css(node, parts[parts.len() - 1]) {
-            // Verify remaining ancestor selector parts in reverse order
-            let mut need = parts.len() - 1;
-            if need == 0 {
-                if let Some(bid) = node.get("backendNodeId").and_then(|v| v.as_i64()) {
-                    if !out.contains(&bid) {
-                        out.push(bid);
-                    }
-                }
-            } else {
-                for anc in ancestors.iter().rev() {
-                    if matches_simple_css(anc, parts[need - 1]) {
-                        need -= 1;
-                        if need == 0 {
-                            break;
-                        }
-                    }
-                }
-                if need == 0 {
-                    if let Some(bid) = node.get("backendNodeId").and_then(|v| v.as_i64()) {
-                        if !out.contains(&bid) {
-                            out.push(bid);
-                        }
-                    }
+        let last_idx = parts.len() - 1;
+        if is_elem
+            && matches_simple_css(node, parts[last_idx].0)
+            && match_ancestors(ancestors, parts, last_idx, ancestors.len())
+        {
+            if let Some(bid) = node.get("backendNodeId").and_then(|v| v.as_i64()) {
+                if !out.contains(&bid) {
+                    out.push(bid);
                 }
             }
         }
@@ -1234,6 +1368,18 @@ fn find_pierced_single_branch(root: &serde_json::Value, s: &str, out: &mut Vec<i
 
     let mut ancestors = Vec::new();
     walk_css(root, &parts, &mut ancestors, out);
+}
+
+/// Walks a pierced CDP DOM tree for literal text (without comma-splitting) to support `click_text()` inside closed shadow roots.
+pub fn find_pierced_text_backend_node_ids(root: &serde_json::Value, txt: &str, exact: bool) -> Vec<i64> {
+    let mut out = Vec::new();
+    let query = if exact {
+        format!("text=:{}", txt)
+    } else {
+        format!("text:{}", txt)
+    };
+    find_pierced_single_branch(root, &query, &mut out);
+    out
 }
 
 /// Walks a `DOM.getDocument({ depth: -1, pierce: true })` tree (including `#shadow-root (closed)`)
@@ -1317,7 +1463,98 @@ mod tests {
 
         let (f_mix, arg_mix) = child_sel_fn("#none, text:Submit");
         assert!(f_mix.contains("b.k === 'text'"));
-        assert_eq!(arg_mix, json!([{ "k": "css", "v": "#none" }, { "k": "text", "v": "Submit" }]));
+        assert_eq!(
+            arg_mix,
+            json!([{ "k": "css", "v": "#none" }, { "k": "text", "v": "Submit", "exact": false }])
+        );
+
+        let (f_mix2, arg_mix2) = child_sel_fn("#none, role:button[name=\"Save\" exact], label=:Email, text=:Go");
+        assert!(f_mix2.contains("b.k === 'role'") && f_mix2.contains("b.k === 'label'"));
+        assert_eq!(
+            arg_mix2,
+            json!([
+                { "k": "css", "v": "#none" },
+                { "k": "role", "role": "button", "name": "Save", "exact": true },
+                { "k": "label", "v": "Email", "exact": true },
+                { "k": "text", "v": "Go", "exact": true }
+            ])
+        );
+    }
+
+    #[test]
+    fn parse_role_query_handles_exact_and_escapes() {
+        assert_eq!(
+            parse_role_query("role:button[name=exact]"),
+            Some(("button".to_string(), Some("exact".to_string()), false))
+        );
+        assert_eq!(
+            parse_role_query("role:button[name=\"Item [1]\" exact]"),
+            Some(("button".to_string(), Some("Item [1]".to_string()), true))
+        );
+        assert_eq!(
+            parse_role_query("role:button[name=\"Say \\\"Hi\\\" \\\\ OK\"]"),
+            Some(("button".to_string(), Some("Say \"Hi\" \\ OK".to_string()), false))
+        );
+    }
+
+    #[test]
+    fn pierced_matcher_supports_closed_shadow_labels_roles_direct_child_and_brackets() {
+        let dom = json!({
+            "nodeType": 9,
+            "children": [{
+                "nodeType": 1,
+                "localName": "section",
+                "backendNodeId": 1,
+                "children": [{
+                    "nodeType": 1,
+                    "localName": "div",
+                    "backendNodeId": 2,
+                    "attributes": ["id", "host"],
+                    "shadowRoots": [{
+                        "nodeType": 11,
+                        "shadowRootType": "closed",
+                        "children": [
+                            {
+                                "nodeType": 1,
+                                "localName": "label",
+                                "backendNodeId": 30,
+                                "attributes": ["for", "sec-in"],
+                                "children": [{ "nodeType": 3, "nodeValue": "Secret Pin" }]
+                            },
+                            {
+                                "nodeType": 1,
+                                "localName": "input",
+                                "backendNodeId": 31,
+                                "attributes": ["id", "sec-in", "data-tag", "a]b"]
+                            },
+                            {
+                                "nodeType": 1,
+                                "localName": "a",
+                                "backendNodeId": 32,
+                                "attributes": ["href", "#x", "role", "presentation"],
+                                "children": [{ "nodeType": 3, "nodeValue": "Decorative" }]
+                            },
+                            {
+                                "nodeType": 1,
+                                "localName": "input",
+                                "backendNodeId": 33,
+                                "attributes": ["type", "submit", "value", "Confirm"]
+                            }
+                        ]
+                    }]
+                }]
+            }]
+        });
+
+        assert_eq!(find_pierced_backend_node_ids(&dom, "label:Secret Pin"), vec![31]);
+        assert_eq!(find_pierced_backend_node_ids(&dom, "label=:Secret Pin"), vec![31]);
+        assert_eq!(find_pierced_backend_node_ids(&dom, "role:link"), Vec::<i64>::new());
+        assert_eq!(find_pierced_backend_node_ids(&dom, "role:presentation"), vec![32]);
+        assert_eq!(find_pierced_backend_node_ids(&dom, "role:button[name=\"Confirm\" exact]"), vec![33]);
+        assert_eq!(find_pierced_backend_node_ids(&dom, "input[data-tag=\"a]b\"]"), vec![31]);
+        assert_eq!(find_pierced_backend_node_ids(&dom, "div>input#sec-in"), vec![31]);
+        assert_eq!(find_pierced_backend_node_ids(&dom, "section>input#sec-in"), Vec::<i64>::new());
+        assert_eq!(find_pierced_backend_node_ids(&dom, "section input#sec-in"), vec![31]);
     }
 
     #[test]

@@ -64,7 +64,9 @@ class _FixtureHandler(http.server.BaseHTTPRequestHandler):
     const ch = document.getElementById('closed-host');
     const sr = ch.attachShadow({mode: 'closed'});
     sr.innerHTML = `
+      <label for="cs-input">Shadow Secret</label>
       <input id="cs-input" placeholder="Secret Code" value="init" />
+      <a href="#decor" role="presentation">Decorative Link</a>
       <button id="cs-btn" onclick="window.__csClicked = true">Verify Human</button>
     `;
 

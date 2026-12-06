@@ -1,16 +1,28 @@
 // src/input.rs — Rust 2021: biological mouse physics (Cubic Bézier, swipe S-curves) and keyboard tables
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Fast nanosecond-derived jitter without pulling in a heavy RNG dependency.
+static ENTROPY_SEQ: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+
+/// Fast per-call SplitMix64 entropy mixed with wall-clock nanos (immune to coarse OS timer resolution).
+fn fast_rand_u64() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = ENTROPY_SEQ.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    let mut z = nanos.wrapping_add(seq);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Fast jitter without pulling in a heavy RNG dependency.
 pub fn jitter(base_ms: u64, spread_ms: u64) -> Duration {
     if spread_ms == 0 {
         return Duration::from_millis(base_ms);
     }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0) as u64;
-    Duration::from_millis(base_ms + nanos % spread_ms)
+    Duration::from_millis(base_ms + fast_rand_u64() % spread_ms)
 }
 
 /// Generates a biological Cubic Bézier trajectory `(x, y, sleep_ms)` from `(sx, sy)` to `(x, y)`.
@@ -70,7 +82,12 @@ pub fn swipe_trajectory(x1: f64, y1: f64, x2: f64, y2: f64) -> Vec<(f64, f64)> {
         let t = i as f64 / steps as f64;
         let ease = t * t * (3.0 - 2.0 * t);
         let cx = x1 + (x2 - x1) * ease;
-        let cy = y1 + (y2 - y1) * ease + (jitter(0, 1000).as_millis() as f64 / 1000.0 - 0.5) * 1.5;
+        let jitter_y = if i < steps {
+            (jitter(0, 1000).as_millis() as f64 / 1000.0 - 0.5) * 1.5
+        } else {
+            0.0
+        };
+        let cy = y1 + (y2 - y1) * ease + jitter_y;
         points.push((cx, cy));
     }
     points
@@ -85,7 +102,7 @@ pub fn key_def(key: &str) -> Option<(&'static str, &'static str, i64, &'static s
         "backspace" => ("Backspace", "Backspace", 8, ""),
         "delete" | "del" => ("Delete", "Delete", 46, ""),
         "insert" | "ins" => ("Insert", "Insert", 45, ""),
-        "space" => (" ", "Space", 32, " "),
+        "space" | " " => (" ", "Space", 32, " "),
         "arrowup" | "up" => ("ArrowUp", "ArrowUp", 38, ""),
         "arrowdown" | "down" => ("ArrowDown", "ArrowDown", 40, ""),
         "arrowleft" | "left" => ("ArrowLeft", "ArrowLeft", 37, ""),
@@ -141,12 +158,32 @@ fn modifier_entry(token: &str) -> Option<(i64, (&'static str, &'static str, i64)
 
 /// Parses a single key name or `+`-separated shortcut chord (`"Control+a"`, `"Shift+Enter"`, `"Escape"`).
 pub fn parse_key_chord(spec: &str) -> Option<KeyChord> {
+    if spec == " " {
+        return Some(KeyChord {
+            modifiers: 0,
+            modifier_keys: Vec::new(),
+            key: " ".to_string(),
+            code: "Space".to_string(),
+            vk: 32,
+            text: " ".to_string(),
+            commands: Vec::new(),
+        });
+    }
+    let trailing_space = spec.ends_with("+ ");
     let trimmed = spec.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    let parts: Vec<&str> = if trimmed == "+" {
+    let parts: Vec<&str> = if trailing_space {
+        let mut p: Vec<&str> = spec[..spec.len() - 2]
+            .split('+')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        p.push(" ");
+        p
+    } else if trimmed == "+" {
         vec!["+"]
     } else if let Some(prefix) = trimmed.strip_suffix("++") {
         let mut p: Vec<&str> = prefix.split('+').map(str::trim).filter(|s| !s.is_empty()).collect();
@@ -285,5 +322,27 @@ mod tests {
 
         assert_eq!(parse_key_chord("F5").unwrap().vk, 116);
         assert!(parse_key_chord("InvalidMod+a").is_none());
+
+        let sp = parse_key_chord(" ").unwrap();
+        assert_eq!(sp.code, "Space");
+        assert_eq!(sp.vk, 32);
+        assert_eq!(sp.text, " ");
+
+        let csp = parse_key_chord("Shift+ ").unwrap();
+        assert_eq!(csp.modifiers, 8);
+        assert_eq!(csp.code, "Space");
+        assert_eq!(csp.vk, 32);
+    }
+
+    #[test]
+    fn swipe_lands_exactly_on_target_and_jitter_varies() {
+        let pts = swipe_trajectory(10.0, 20.0, 250.0, 80.0);
+        let (lx, ly) = *pts.last().unwrap();
+        assert!((lx - 250.0).abs() < 1e-6);
+        assert!((ly - 80.0).abs() < 1e-6);
+
+        let vals: std::collections::HashSet<u128> =
+            (0..32).map(|_| jitter(0, 10_000).as_millis()).collect();
+        assert!(vals.len() > 8, "expected distinct jitter values, got {:?}", vals);
     }
 }

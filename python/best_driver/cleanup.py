@@ -219,7 +219,9 @@ def _scan_processes() -> Tuple[Dict[int, Tuple[int, str, str]], Set[int]]:
                             ppid = int(fields[1])
                 except OSError:
                     pass
-                chromium[pid] = (ppid, exe_name, " ".join(parts))
+                # Quote individual argv entries containing whitespace so `_extract_profile_dir` preserves spaces
+                quoted_cmd = " ".join(f'"{p}"' if (" " in p or "\t" in p) else p for p in parts)
+                chromium[pid] = (ppid, exe_name, quoted_cmd)
             except OSError:
                 continue
         return chromium, live_pids
@@ -302,21 +304,26 @@ def _terminate_pid_tree(pid: int) -> bool:
 def _safe_remove_dir(path: str) -> Tuple[bool, Optional[str]]:
     """Atomically stage then remove `path` so locked live profiles are never partially corrupted."""
     if sys.platform == "win32":
-        staged = f"{path}{_STAGING_SUFFIX}_{os.getpid()}_{uuid.uuid4().hex[:6]}"
-        try:
-            os.rename(path, staged)
-        except OSError:
-            return False, None  # Locked / in-use by another process — skip untouched
+        already_staged = _STAGING_SUFFIX in os.path.basename(path)
+        if already_staged:
+            staged = path
+        else:
+            staged = f"{path}{_STAGING_SUFFIX}_{os.getpid()}_{uuid.uuid4().hex[:6]}"
+            try:
+                os.rename(path, staged)
+            except OSError:
+                return False, None  # Locked / in-use by another process — skip untouched
         try:
             shutil.rmtree(staged)
             return True, None
         except OSError as exc:
             # Best-effort restore if deletion failed mid-way
-            try:
-                if os.path.exists(staged) and not os.path.exists(path):
-                    os.rename(staged, path)
-            except OSError:
-                pass
+            if not already_staged:
+                try:
+                    if os.path.exists(staged) and not os.path.exists(path):
+                        os.rename(staged, path)
+                except OSError:
+                    pass
             return False, f"{path}: {exc}"
 
     try:

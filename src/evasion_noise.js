@@ -39,8 +39,8 @@
         };
 
         const spoofedGetImageData = mask(({
-            getImageData(sx, sy, sw, sh) {
-                const img = origGetImageData.call(this, sx, sy, sw, sh);
+            getImageData(sx, sy, sw, sh, settings) {
+                const img = origGetImageData.apply(this, arguments);
                 if (sw * sh >= 16) perturb(img.data);
                 return img;
             }

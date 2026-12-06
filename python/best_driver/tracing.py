@@ -234,6 +234,12 @@ class TraceRecorder:
         if not self._stopped:
             if self._screenshots:
                 await self.capture_snapshot("trace:stop")
+            # Drain buffered network/console events before stopping background loops
+            await asyncio.sleep(0.02)
+            for _ in range(15):
+                if not self._pending_net:
+                    break
+                await asyncio.sleep(0.015)
             self._stopped = True
             if self._net_stream is not None:
                 self._net_stream.close()
@@ -254,6 +260,8 @@ class TraceRecorder:
         return self.to_dict()
 
     def close_sync(self) -> None:
+        from .network import _cancel_task_safe
+
         self._stopped = True
         if self._net_stream is not None:
             self._net_stream.close()
@@ -262,17 +270,13 @@ class TraceRecorder:
         if self._err_stream is not None:
             self._err_stream.close()
         for task in self._tasks:
-            if not task.done():
-                try:
-                    task.cancel()
-                except Exception:
-                    pass
+            _cancel_task_safe(task)
         self._tasks.clear()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "tool": "best-driver",
-            "version": "0.4.0",
+            "version": "0.4.1",
             "started_at": self.started_at,
             "duration_ms": self._rel_ms(),
             "event_count": len(self.events),
@@ -284,7 +288,12 @@ class TraceRecorder:
 
 def render_trace_html(trace: Dict[str, Any]) -> str:
     """Render a standalone single-file dark-mode interactive HTML Trace Viewer."""
-    payload = _json.dumps(trace).replace("</", "<\\/")
+    payload = (
+        _json.dumps(trace)
+        .replace("</", "<\\/")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
     started = _html.escape(str(trace.get("started_at", "")))
     dur = trace.get("duration_ms", 0)
     return f"""<!DOCTYPE html>
@@ -363,8 +372,15 @@ TRACE.snapshots.forEach((s, i) => {{
   const d = document.createElement('div');
   d.className = 'thumb';
   d.onclick = () => showSnap(i);
-  d.innerHTML = (s.image_jpeg_b64 ? `<img src="data:image/jpeg;base64,${{s.image_jpeg_b64}}" />` : '') +
-    `<div class="cap">${{s.t_ms}}ms ${{s.label}}</div>`;
+  if (s.image_jpeg_b64) {{
+    const img = document.createElement('img');
+    img.src = 'data:image/jpeg;base64,' + s.image_jpeg_b64;
+    d.appendChild(img);
+  }}
+  const cap = document.createElement('div');
+  cap.className = 'cap';
+  cap.textContent = `${{s.t_ms}}ms ${{s.label || ''}}`;
+  d.appendChild(cap);
   film.appendChild(d);
 }});
 if (TRACE.snapshots.length) showSnap(0);
@@ -382,12 +398,26 @@ if (TRACE.snapshots.length) showSnap(0);
 }});
 
 function renderEvents() {{
-  evBox.innerHTML = '';
+  evBox.textContent = '';
   TRACE.events.filter(e => activeKind === 'all' || e.kind === activeKind).forEach(e => {{
     const row = document.createElement('div');
-    row.className = 'ev ' + e.kind;
-    row.innerHTML = `<div><span class="t">${{e.t_ms}}ms</span><span>${{e.title || ''}}</span></div>` +
-      (e.detail ? `<div class="d">${{e.detail}}</div>` : '');
+    const safeKind = String(e.kind || '').replace(/[^a-z0-9_-]/gi, '');
+    row.className = 'ev ' + safeKind;
+    const head = document.createElement('div');
+    const tSpan = document.createElement('span');
+    tSpan.className = 't';
+    tSpan.textContent = `${{e.t_ms}}ms`;
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = String(e.title || '');
+    head.appendChild(tSpan);
+    head.appendChild(titleSpan);
+    row.appendChild(head);
+    if (e.detail) {{
+      const det = document.createElement('div');
+      det.className = 'd';
+      det.textContent = String(e.detail);
+      row.appendChild(det);
+    }}
     row.onclick = () => {{
       if (typeof e.snapshot_idx === 'number') showSnap(e.snapshot_idx);
       else if (TRACE.snapshots.length) {{
@@ -456,7 +486,7 @@ async def stop_tracing(tab: Any, path: Optional[PathLike] = None) -> Dict[str, A
         if rec is not None
         else {
             "tool": "best-driver",
-            "version": "0.4.0",
+            "version": "0.4.1",
             "started_at": "",
             "duration_ms": 0.0,
             "event_count": 0,
