@@ -2,6 +2,12 @@
 
 All notable changes to `best-driver` are documented in this file.
 
+## [0.5.1] - 2026-12-16
+
+### Fixed
+- **CI & Test Harness Hardening (`tests/`, `.github/workflows/CI.yml`)**:
+  - Guarded local proxy test fixtures (`_AuthProxyHandler`) against Chromium background `CONNECT`/non-loopback/404 requests, enabled `daemon_threads = True` across local test HTTP servers, bounded multiprocessing pool wait timeout, and added `timeout-minutes: 20` + `faulthandler_timeout=120` to the CI `check` job.
+
 ## [0.5.0] - 2026-12-16
 
 ### Added

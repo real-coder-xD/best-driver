@@ -16,6 +16,7 @@ import base64
 import http.server
 import json
 import threading
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Iterator, List
@@ -241,6 +242,7 @@ class _AdblockFixtureHandler(http.server.BaseHTTPRequestHandler):
 @pytest.fixture(scope="module")
 def adblock_server() -> Iterator[str]:
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _AdblockFixtureHandler)
+    srv.daemon_threads = True
     port = srv.server_address[1]
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
@@ -626,23 +628,54 @@ def test_adblock_concurrency_burst_and_authenticated_proxy(adblock_server: str) 
         def log_message(self, format: str, *args: Any) -> None:
             return
 
-        def do_GET(self) -> None:
-            if self.headers.get("Proxy-Authorization") != expected_auth:
-                self.send_response(407)
-                self.send_header("Proxy-Authenticate", 'Basic realm="test"')
+        def do_CONNECT(self) -> None:
+            try:
+                self.send_response(501)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+
+        def do_GET(self) -> None:
+            if self.headers.get("Proxy-Authorization") != expected_auth:
+                try:
+                    self.send_response(407)
+                    self.send_header("Proxy-Authenticate", 'Basic realm="test"')
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+                return
+            if not self.path.startswith(("http://localhost:", "http://127.0.0.1:")):
+                try:
+                    self.send_response(403)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
                 return
             proxy_seen.append(self.path)
-            with urllib.request.urlopen(self.path, timeout=5) as resp:
-                data = resp.read()
-                self.send_response(resp.status)
-                self.send_header("Content-Type", resp.headers.get("Content-Type", "application/octet-stream"))
+            try:
+                with urllib.request.urlopen(self.path, timeout=3) as resp:
+                    data = resp.read()
+                    status = resp.status
+                    ctype = resp.headers.get("Content-Type", "application/octet-stream")
+            except urllib.error.HTTPError as err:
+                data = b""
+                status = err.code
+                ctype = "text/plain"
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
-                self.wfile.write(data)
+                if data:
+                    self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
 
     proxy_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _AuthProxyHandler)
+    proxy_srv.daemon_threads = True
     proxy_port = proxy_srv.server_address[1]
     threading.Thread(target=proxy_srv.serve_forever, daemon=True).start()
 

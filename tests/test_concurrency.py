@@ -60,6 +60,7 @@ class _ConcurrencyHandler(http.server.BaseHTTPRequestHandler):
 @pytest.fixture(scope="module")
 def conc_server() -> Iterator[str]:
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ConcurrencyHandler)
+    srv.daemon_threads = True
     port = srv.server_address[1]
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
@@ -247,7 +248,7 @@ def test_multiprocessing_spawn_parallel_browsers_and_shared_snapshot(
     tasks = [(i, conc_server, str(snap_path)) for i in range(4)]
 
     with ctx.Pool(processes=4) as pool:
-        results = pool.map(_mp_worker, tasks)
+        results = pool.map_async(_mp_worker, tasks).get(timeout=120)
 
     ports = {r["port"] for r in results}
     profiles = {r["profile_dir"] for r in results}

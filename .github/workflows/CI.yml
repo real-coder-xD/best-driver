@@ -21,6 +21,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -39,7 +40,7 @@ jobs:
           python -m pip install --upgrade pip maturin pytest
           maturin build --release -i "$(which python)" --out dist
           pip install --force-reinstall dist/best_driver-*.whl
-          pytest -v tests/
+          pytest -v -o faulthandler_timeout=120 tests/
 
   linux:
     runs-on: ${{ matrix.platform.runner }}
