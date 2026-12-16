@@ -57,7 +57,10 @@ async def run():
     print(f"4. Attribute (@placeholder=...): {c4}")
     print(f"5. Attribute (@name=...): {c5}")
     print(f"6. Shadow DOM (#secret-shadow): {c6} | Content: '{shadow_txt}'")
-    print(f"7. ele() metadata: tag={info.get('tag')}, id={info.get('id')}, value={info.get('value')}")
+    if info is not None:
+        print(f"7. ele() metadata: tag={info.get('tag')}, id={info.get('id')}, value={info.get('value')}")
+    else:
+        print("7. ele() metadata: None")
     print(f"8. human_type result: '{typed_val}'")
     print("9. swipe gesture: OK")
 

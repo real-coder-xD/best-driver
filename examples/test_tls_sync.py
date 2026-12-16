@@ -112,7 +112,9 @@ async def main() -> None:
             state = await tab.storage_state(state_path)
             assert os.path.exists(state_path)
             assert state["user_agent"] == fp["user_agent"]
-            with http_tls.Session(storage_state=state_path, impersonate=state["impersonate"]) as sync_s:
+            impersonate = state["impersonate"]
+            assert impersonate is not None
+            with http_tls.Session(storage_state=state_path, impersonate=impersonate) as sync_s:
                 r3 = sync_s.get("https://httpbin.org/cookies").json()
                 assert r3["cookies"].get("cf_clearance_sim") == "httponly_secret_token_xyz"
                 assert r3["cookies"].get("tls_refreshed") == "rust_99"
