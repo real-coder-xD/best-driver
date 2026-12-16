@@ -139,12 +139,13 @@ jobs:
   macos:
     runs-on: ${{ matrix.platform.runner }}
     strategy:
+      max-parallel: 1
       matrix:
         platform:
-          - runner: macos-15-intel
-            target: x86_64
           - runner: macos-latest
             target: aarch64
+          - runner: macos-15-intel
+            target: x86_64
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
