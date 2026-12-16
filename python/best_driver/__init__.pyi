@@ -8,7 +8,7 @@ Smart Locator syntax accepted across `Tab` and `Element` queries:
 """
 
 import os
-from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Literal, Optional, Sequence, TypedDict, Union, overload
+from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Generic, Iterable, Literal, Optional, Sequence, TypedDict, TypeVar, Union, overload
 
 if TYPE_CHECKING:
     from http_tls import AsyncSession as HttpTlsAsyncSession  # type: ignore[import-not-found]
@@ -25,6 +25,10 @@ RouteStage = Literal["request", "response"]
 LocatorState = Literal["attached", "visible", "hidden", "detached"]
 WindowState = Literal["normal", "minimized", "maximized", "fullscreen"]
 StealthMode = Literal["standard", "minimal", "aggressive", "off"]
+PoolMode = Literal["context", "browser"]
+
+_T = TypeVar("_T")
+_R = TypeVar("_R")
 AriaRole = Literal[
     "button",
     "link",
@@ -64,6 +68,100 @@ PermissionName = Literal[
     "midi-sysex",
     "background-sync",
 ]
+
+
+class AdblockStats(TypedDict):
+    """Per-tab or engine-wide adblock counters returned by `adblock_stats()`."""
+
+    checked: int
+    blocked: int
+    redirected: int
+    rewritten: int
+    cosmetic_injected: int
+
+
+class AdblockCheckResult(TypedDict, total=False):
+    """Result returned by `AdblockEngine.check()`."""
+
+    action: Literal["allow", "block", "redirect", "rewrite"]
+    blocked: bool
+    mime: str
+    body_b64: str
+    url: str
+
+
+class AdblockCosmeticPlan(TypedDict):
+    """Cosmetic CSS rules and scriptlet payload returned by `AdblockEngine.cosmetic_for_url()`."""
+
+    css: str
+    scriptlet_js: str
+    generichide: bool
+    exceptions: list[str]
+
+
+class AdblockConfigDict(TypedDict, total=False):
+    """Dictionary configuration accepted by `start(adblock=...)` and `new_context(adblock=...)`."""
+
+    enabled: bool
+    cosmetic: bool
+    surrogates: bool
+    intercept_xhr: bool
+    include_defaults: bool
+    rules: Union[str, Sequence[str]]
+    lists: Union[PathLike, Sequence[PathLike]]
+    allow_domains: Union[str, Sequence[str]]
+    engine: AdblockEngine
+
+
+AdblockOption = Union[bool, AdblockEngine, AdblockConfigDict, PathLike, Sequence[str]]
+
+
+class AdblockEngine:
+    """Compiled native Rust adblock engine powered by Brave's `adblock-rust` crate.
+
+    Supports EasyList / EasyPrivacy / uBlock Origin network filters (`$third-party`, `@@` exceptions,
+    `$redirect` surrogates, `$removeparam`), cosmetic CSS hiding (`##`, `#@#`, `:style()`),
+    uBlock scriptlets (`##+js(...)`), and fast binary `.dat` snapshot serialization.
+    """
+
+    def __init__(
+        self,
+        rules: Optional[Union[str, Sequence[str]]] = None,
+        *,
+        lists: Optional[Union[PathLike, Sequence[PathLike]]] = None,
+        include_defaults: bool = True,
+    ) -> None: ...
+    @staticmethod
+    def default() -> AdblockEngine:
+        """Return the cached built-in default adblock engine."""
+        ...
+    @staticmethod
+    def from_snapshot(source: Union[bytes, PathLike]) -> AdblockEngine:
+        """Deserialize a pre-compiled binary `.dat` snapshot from bytes or a file path."""
+        ...
+    def to_snapshot(self) -> bytes:
+        """Serialize the compiled filter engine into a compact binary `.dat` buffer."""
+        ...
+    def save_snapshot(self, path: PathLike) -> int:
+        """Save the compiled binary `.dat` snapshot to `path` and return the number of bytes written."""
+        ...
+    @property
+    def rule_count(self) -> int: ...
+    def stats(self) -> AdblockStats: ...
+    def reset_stats(self) -> None: ...
+    def check(
+        self,
+        url: str,
+        source_url: str = "",
+        resource_type: str = "Other",
+        method: str = "GET",
+        surrogates: bool = True,
+    ) -> AdblockCheckResult:
+        """Evaluate a network request URL against the compiled filter engine."""
+        ...
+    def cosmetic_for_url(self, url: str) -> AdblockCosmeticPlan:
+        """Return cosmetic CSS rules and scriptlet JS matching `url`."""
+        ...
 
 
 class WindowBounds(TypedDict):
@@ -796,6 +894,31 @@ class Tab:
         """Block matching URL wildcard patterns (e.g. `["*.png", "*analytics*"]`)."""
         ...
 
+    @property
+    def adblock_enabled(self) -> bool:
+        """Whether the native Rust adblock engine is currently enabled on this tab."""
+        ...
+
+    def adblock_stats(self) -> AdblockStats:
+        """Return per-tab adblock telemetry counters (`checked`, `blocked`, `redirected`, `rewritten`, `cosmetic_injected`)."""
+        ...
+
+    async def set_adblock(
+        self,
+        enabled: bool = True,
+        *,
+        cosmetic: bool = True,
+        surrogates: bool = True,
+        intercept_xhr: bool = False,
+        rules: Optional[Union[str, Sequence[str]]] = None,
+        lists: Optional[Union[PathLike, Sequence[PathLike]]] = None,
+        allow_domains: Optional[Sequence[str]] = None,
+        engine: Optional[AdblockEngine] = None,
+        include_defaults: bool = True,
+    ) -> None:
+        """Enable, reconfigure, or disable the native Rust adblock engine on this tab."""
+        ...
+
     async def wait_for_response(
         self,
         url_pattern: str,
@@ -1288,7 +1411,7 @@ class RequestStream(AsyncIterator[StreamedRequest]):
     def __aiter__(self) -> RequestStream: ...
     async def __anext__(self) -> StreamedRequest: ...
     async def __aenter__(self) -> RequestStream: ...
-    async def __aexit__(self, *args: Any) -> bool: ...
+    async def __aexit__(self, *args: Any) -> Literal[False]: ...
 
 
 class ResponseStream(AsyncIterator[StreamedResponse]):
@@ -1305,7 +1428,7 @@ class ResponseStream(AsyncIterator[StreamedResponse]):
     def __aiter__(self) -> ResponseStream: ...
     async def __anext__(self) -> StreamedResponse: ...
     async def __aenter__(self) -> ResponseStream: ...
-    async def __aexit__(self, *args: Any) -> bool: ...
+    async def __aexit__(self, *args: Any) -> Literal[False]: ...
 
 
 class ConsoleMessage:
@@ -1358,7 +1481,7 @@ class ConsoleStream(AsyncIterator[ConsoleMessage]):
     def __aiter__(self) -> ConsoleStream: ...
     async def __anext__(self) -> ConsoleMessage: ...
     async def __aenter__(self) -> ConsoleStream: ...
-    async def __aexit__(self, *args: Any) -> bool: ...
+    async def __aexit__(self, *args: Any) -> Literal[False]: ...
 
 
 class PageErrorStream(AsyncIterator[PageError]):
@@ -1379,7 +1502,7 @@ class PageErrorStream(AsyncIterator[PageError]):
     def __aiter__(self) -> PageErrorStream: ...
     async def __anext__(self) -> PageError: ...
     async def __aenter__(self) -> PageErrorStream: ...
-    async def __aexit__(self, *args: Any) -> bool: ...
+    async def __aexit__(self, *args: Any) -> Literal[False]: ...
 
 
 class CrashStream(AsyncIterator[CrashEvent]):
@@ -1396,7 +1519,7 @@ class CrashStream(AsyncIterator[CrashEvent]):
     def __aiter__(self) -> CrashStream: ...
     async def __anext__(self) -> CrashEvent: ...
     async def __aenter__(self) -> CrashStream: ...
-    async def __aexit__(self, *args: Any) -> bool: ...
+    async def __aexit__(self, *args: Any) -> Literal[False]: ...
 
 
 class PopupStream(AsyncIterator[Tab]):
@@ -1413,7 +1536,7 @@ class PopupStream(AsyncIterator[Tab]):
     def __aiter__(self) -> PopupStream: ...
     async def __anext__(self) -> Tab: ...
     async def __aenter__(self) -> PopupStream: ...
-    async def __aexit__(self, *args: Any) -> bool: ...
+    async def __aexit__(self, *args: Any) -> Literal[False]: ...
 
 
 class PopupExpectation:
@@ -1427,7 +1550,7 @@ class PopupExpectation:
         ...
 
     async def __aenter__(self) -> PopupExpectation: ...
-    async def __aexit__(self, *args: Any) -> bool: ...
+    async def __aexit__(self, *args: Any) -> Literal[False]: ...
     def __await__(self) -> Any: ...
 
 
@@ -1720,7 +1843,7 @@ class BrowserContext:
         ...
 
     async def __aenter__(self) -> BrowserContext: ...
-    async def __aexit__(self, *args: Any) -> bool: ...
+    async def __aexit__(self, *args: Any) -> Literal[False]: ...
 
 
 class Browser:
@@ -1779,6 +1902,31 @@ class Browser:
         """Navigate the main tab (or a new tab when `new_tab=True`) to `url`."""
         ...
 
+    @property
+    def adblock_enabled(self) -> bool:
+        """Whether native Rust adblocking is enabled at the browser level."""
+        ...
+
+    def adblock_stats(self) -> AdblockStats:
+        """Return aggregated adblock counters across the shared browser engine."""
+        ...
+
+    async def set_adblock(
+        self,
+        enabled: bool = True,
+        *,
+        cosmetic: bool = True,
+        surrogates: bool = True,
+        intercept_xhr: bool = False,
+        rules: Optional[Union[str, Sequence[str]]] = None,
+        lists: Optional[Union[PathLike, Sequence[PathLike]]] = None,
+        allow_domains: Optional[Sequence[str]] = None,
+        engine: Optional[AdblockEngine] = None,
+        include_defaults: bool = True,
+    ) -> None:
+        """Enable, reconfigure, or disable native Rust adblocking for all current and future tabs."""
+        ...
+
     async def new_context(
         self,
         proxy: Optional[str] = None,
@@ -1790,8 +1938,9 @@ class Browser:
         locale: Optional[str] = None,
         timezone: Optional[str] = None,
         extra_headers: Optional[dict[str, str]] = None,
+        adblock: Optional[AdblockOption] = None,
     ) -> BrowserContext:
-        """Create an isolated incognito `BrowserContext` with separate cookies, storage, proxy, and emulation overrides."""
+        """Create an isolated incognito `BrowserContext` with separate cookies, storage, proxy, adblock, and emulation overrides."""
         ...
 
     async def stop(self) -> None:
@@ -1799,7 +1948,7 @@ class Browser:
         ...
 
     async def __aenter__(self) -> Browser: ...
-    async def __aexit__(self, *args: Any) -> bool: ...
+    async def __aexit__(self, *args: Any) -> Literal[False]: ...
 
 
 async def start(
@@ -1811,6 +1960,7 @@ async def start(
     keep_open: bool = False,
     start_url: Optional[str] = None,
     stealth: StealthMode = "standard",
+    adblock: Optional[AdblockOption] = None,
 ) -> Browser:
     """Launch Chromium over a single flattened browser-level CDP WebSocket.
 
@@ -1823,6 +1973,7 @@ async def start(
         keep_open: Keep Chromium running independently after `stop()`, `async with`, or Python exit.
         start_url: Optional initial URL argument passed to Chromium (`None` skips `about:blank` by default).
         stealth: Stealth profile — `"standard"` (zero-lie lazy prototype stealth + OS-consistent WebGL fallback), `"minimal"` (pure C++ flags + zero injected JS, Patchright-grade), `"aggressive"` (adds Canvas/Audio micro-noise), or `"off"`.
+        adblock: Native Rust adblock configuration (`True`, `AdblockEngine`, config dict, filter file path, or rule list).
     """
     ...
 
@@ -1856,15 +2007,240 @@ def cleanup(
     ...
 
 
+class PoolStats(TypedDict):
+    """Runtime execution metrics returned by `BrowserPool.stats()`."""
+
+    submitted: int
+    completed: int
+    failed: int
+    retried: int
+    restarts: int
+    active: int
+    browsers: int
+
+
+class PoolStream(Generic[_T, _R]):
+    """Async iterator and async context manager returned by `BrowserPool.iter_completed()`."""
+
+    async def aclose(self) -> None: ...
+    def __aiter__(self) -> AsyncIterator[tuple[int, _T, _R]]: ...
+    async def __anext__(self) -> tuple[int, _T, _R]: ...
+    async def __aenter__(self) -> PoolStream[_T, _R]: ...
+    async def __aexit__(self, *args: Any) -> Literal[False]: ...
+
+
+class BrowserPool:
+    """Managed pool of Chromium browsers or isolated `BrowserContext`s for concurrent automation."""
+
+    def __init__(
+        self,
+        concurrency: int = 4,
+        *,
+        mode: PoolMode = "context",
+        browsers: Optional[int] = None,
+        headless: bool = True,
+        browser_path: Optional[PathLike] = None,
+        extra_args: Optional[Sequence[str]] = None,
+        stealth: StealthMode = "standard",
+        adblock: Optional[AdblockOption] = None,
+        proxy: Optional[str] = None,
+        proxies: Optional[Sequence[str]] = None,
+        user_data_dirs: Optional[Sequence[PathLike]] = None,
+        context_kwargs: Optional[dict[str, Any]] = None,
+        retries: int = 0,
+        retry_delay: float = 0.5,
+        timeout: Optional[float] = None,
+        restart_on_crash: bool = True,
+    ) -> None: ...
+
+    @property
+    def concurrency(self) -> int: ...
+
+    @property
+    def mode(self) -> PoolMode: ...
+
+    @property
+    def browser_count(self) -> int: ...
+
+    @property
+    def is_running(self) -> bool: ...
+
+    @property
+    def browsers(self) -> list[Browser]: ...
+
+    def stats(self) -> PoolStats: ...
+
+    def adblock_stats(self) -> AdblockStats: ...
+
+    async def start(self) -> BrowserPool: ...
+
+    async def stop(self) -> None: ...
+
+    async def __aenter__(self) -> BrowserPool: ...
+
+    async def __aexit__(self, *args: Any) -> Literal[False]: ...
+
+    async def run(
+        self,
+        fn: Callable[[Tab], Awaitable[_R]],
+        *,
+        retries: Optional[int] = None,
+        timeout: Optional[float] = None,
+    ) -> _R: ...
+
+    @overload
+    async def map(
+        self,
+        items: Iterable[_T],
+        fn: Callable[[Tab, _T], Awaitable[_R]],
+        *,
+        return_exceptions: Literal[False] = False,
+        retries: Optional[int] = None,
+        timeout: Optional[float] = None,
+    ) -> list[_R]: ...
+
+    @overload
+    async def map(
+        self,
+        items: Iterable[_T],
+        fn: Callable[[Tab, _T], Awaitable[_R]],
+        *,
+        return_exceptions: Literal[True],
+        retries: Optional[int] = None,
+        timeout: Optional[float] = None,
+    ) -> list[Union[_R, BaseException]]: ...
+
+    @overload
+    async def map(
+        self,
+        items: Iterable[_T],
+        fn: Callable[[Tab, _T], Awaitable[_R]],
+        *,
+        return_exceptions: bool = False,
+        retries: Optional[int] = None,
+        timeout: Optional[float] = None,
+    ) -> list[Any]: ...
+
+    @overload
+    def iter_completed(
+        self,
+        items: Iterable[_T],
+        fn: Callable[[Tab, _T], Awaitable[_R]],
+        *,
+        return_exceptions: Literal[False] = False,
+        retries: Optional[int] = None,
+        timeout: Optional[float] = None,
+    ) -> PoolStream[_T, _R]: ...
+
+    @overload
+    def iter_completed(
+        self,
+        items: Iterable[_T],
+        fn: Callable[[Tab, _T], Awaitable[_R]],
+        *,
+        return_exceptions: Literal[True],
+        retries: Optional[int] = None,
+        timeout: Optional[float] = None,
+    ) -> PoolStream[_T, Union[_R, BaseException]]: ...
+
+    @overload
+    def iter_completed(
+        self,
+        items: Iterable[_T],
+        fn: Callable[[Tab, _T], Awaitable[_R]],
+        *,
+        return_exceptions: bool = False,
+        retries: Optional[int] = None,
+        timeout: Optional[float] = None,
+    ) -> PoolStream[_T, Any]: ...
+
+
+@overload
+async def run_parallel(
+    items: Iterable[_T],
+    fn: Callable[[Tab, _T], Awaitable[_R]],
+    *,
+    concurrency: int = 4,
+    mode: PoolMode = "context",
+    browsers: Optional[int] = None,
+    headless: bool = True,
+    browser_path: Optional[PathLike] = None,
+    extra_args: Optional[Sequence[str]] = None,
+    stealth: StealthMode = "standard",
+    adblock: Optional[AdblockOption] = None,
+    proxy: Optional[str] = None,
+    proxies: Optional[Sequence[str]] = None,
+    user_data_dirs: Optional[Sequence[PathLike]] = None,
+    context_kwargs: Optional[dict[str, Any]] = None,
+    retries: int = 0,
+    retry_delay: float = 0.5,
+    timeout: Optional[float] = None,
+    return_exceptions: Literal[False] = False,
+    restart_on_crash: bool = True,
+) -> list[_R]: ...
+
+
+@overload
+async def run_parallel(
+    items: Iterable[_T],
+    fn: Callable[[Tab, _T], Awaitable[_R]],
+    *,
+    concurrency: int = 4,
+    mode: PoolMode = "context",
+    browsers: Optional[int] = None,
+    headless: bool = True,
+    browser_path: Optional[PathLike] = None,
+    extra_args: Optional[Sequence[str]] = None,
+    stealth: StealthMode = "standard",
+    adblock: Optional[AdblockOption] = None,
+    proxy: Optional[str] = None,
+    proxies: Optional[Sequence[str]] = None,
+    user_data_dirs: Optional[Sequence[PathLike]] = None,
+    context_kwargs: Optional[dict[str, Any]] = None,
+    retries: int = 0,
+    retry_delay: float = 0.5,
+    timeout: Optional[float] = None,
+    return_exceptions: Literal[True],
+    restart_on_crash: bool = True,
+) -> list[Union[_R, BaseException]]: ...
+
+
+@overload
+async def run_parallel(
+    items: Iterable[_T],
+    fn: Callable[[Tab, _T], Awaitable[_R]],
+    *,
+    concurrency: int = 4,
+    mode: PoolMode = "context",
+    browsers: Optional[int] = None,
+    headless: bool = True,
+    browser_path: Optional[PathLike] = None,
+    extra_args: Optional[Sequence[str]] = None,
+    stealth: StealthMode = "standard",
+    adblock: Optional[AdblockOption] = None,
+    proxy: Optional[str] = None,
+    proxies: Optional[Sequence[str]] = None,
+    user_data_dirs: Optional[Sequence[PathLike]] = None,
+    context_kwargs: Optional[dict[str, Any]] = None,
+    retries: int = 0,
+    retry_delay: float = 0.5,
+    timeout: Optional[float] = None,
+    return_exceptions: bool = False,
+    restart_on_crash: bool = True,
+) -> list[Any]: ...
+
+
 async def connect(
     endpoint: Union[int, str],
     proxy: Optional[str] = None,
+    adblock: Optional[AdblockOption] = None,
 ) -> Browser:
     """Connect to an already-running Chromium instance over CDP without taking process ownership.
 
     Args:
         endpoint: DevTools port (`9222`), HTTP URL (`"http://127.0.0.1:9222"`), `host:port`, or full `"ws://..."` URL.
         proxy: Optional proxy URL metadata for `tab.tls_session()` handoff.
+        adblock: Native Rust adblock configuration (`True`, `AdblockEngine`, config dict, filter file path, or rule list).
     """
     ...
 
@@ -1901,10 +2277,17 @@ async def sync_from_tls(
 
 
 __all__ = [
+    "AdblockCheckResult",
+    "AdblockConfigDict",
+    "AdblockCosmeticPlan",
+    "AdblockEngine",
+    "AdblockOption",
+    "AdblockStats",
     "AriaRole",
     "Browser",
     "BrowserContext",
     "BrowserFingerprint",
+    "BrowserPool",
     "CleanupReport",
     "ConsoleMessage",
     "ConsoleStream",
@@ -1930,6 +2313,9 @@ __all__ = [
     "PageErrorStream",
     "PathLike",
     "PermissionName",
+    "PoolMode",
+    "PoolStats",
+    "PoolStream",
     "PopupExpectation",
     "PopupStream",
     "RequestStream",
@@ -1950,6 +2336,7 @@ __all__ = [
     "WindowState",
     "cleanup",
     "connect",
+    "run_parallel",
     "start",
     "sync_from_tls",
     "tls_session",

@@ -1,4 +1,4 @@
-from .best_driver import Browser, BrowserContext, Element, EventStream, Tab, connect, start # type: ignore
+from .best_driver import AdblockEngine, Browser, BrowserContext, Element, EventStream, Tab, connect, start # type: ignore
 from .cleanup import CleanupReport, cleanup
 from .events import (
     ConsoleMessage,
@@ -19,12 +19,15 @@ from .network import (
     StreamedRequest,
     StreamedResponse,
 )
+from .pool import BrowserPool, PoolMode, PoolStats, PoolStream, run_parallel
 from .tls import sync_from_tls, tls_session
 from .tracing import TraceRecorder
 
 __all__ = [
+    "AdblockEngine",
     "Browser",
     "BrowserContext",
+    "BrowserPool",
     "CleanupReport",
     "ConsoleMessage",
     "ConsoleStream",
@@ -37,6 +40,9 @@ __all__ = [
     "Locator",
     "PageError",
     "PageErrorStream",
+    "PoolMode",
+    "PoolStats",
+    "PoolStream",
     "PopupExpectation",
     "PopupStream",
     "RequestStream",
@@ -48,6 +54,7 @@ __all__ = [
     "TraceRecorder",
     "cleanup",
     "connect",
+    "run_parallel",
     "start",
     "sync_from_tls",
     "tls_session",

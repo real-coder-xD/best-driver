@@ -63,3 +63,9 @@ Changelog = "https://github.com/real-coder-xD/best-driver/blob/main/CHANGELOG.md
 [tool.maturin]
 python-source = "python"
 features = ["extension-module"]
+
+[tool.pyrefly]
+search-path = ["python"]
+
+[tool.pyright]
+extraPaths = ["python"]

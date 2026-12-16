@@ -2,6 +2,23 @@
 
 All notable changes to `best-driver` are documented in this file.
 
+## [0.5.0] - 2026-12-16
+
+### Added
+- **Native Rust Adblock Engine (`src/adblock.rs`, `AdblockEngine`, `start(..., adblock=...)`)**:
+  - Embedded Brave's multi-threaded `adblock-rust` (`0.13`, `Send + Sync`, outside the Python GIL) directly into the Tokio CDP multiplexer — blocking ads, trackers, and popunders with zero MITM certificates (100% TLS/JA4 parity) and zero `--load-extension`.
+  - Supports EasyList / EasyPrivacy / uBlock Origin network filtering (`$third-party`, `@@` exceptions, `$removeparam`, `$subdocument` via `frameId != target_id`), built-in `$redirect` surrogates (`adsbygoogle.js`, `analytics.js`, `ga.js`, `gtm.js`, `gpt.js`, `noop*`, `1x1.gif`, `2x2.png`), CSP-safe `document.adoptedStyleSheets` cosmetic hiding (`##`, `#@#`, `:style()`, `$generichide`, zero `Runtime.enable`), and uBlock scriptlets (`set-constant`, `json-prune`, `json-prune-objects`, `no-window-open-if`, `no-setTimeout-if`, `abort-on-property-read/write`, etc.) including YouTube & Facebook rules.
+  - Binary `.dat` snapshot serialization (`save_snapshot` / `from_snapshot`, ~4–5 ms reload, atomic cross-process writes), per-`Browser` and per-`Tab` `adblock_stats()`, runtime `set_adblock()`, `allow_domains`, `intercept_xhr=False` safe default (preventing Chromium streaming `POST` stalls on YouTube Shorts), and seamless coexistence with `tab.route()` and authenticated proxies.
+- **High-Level Concurrent Pool (`python/best_driver/pool.py`, `BrowserPool`, `PoolStream`, `run_parallel`)**:
+  - Bounded concurrent execution over isolated `BrowserContext`s (`mode="context"`, 1..K browsers, ~5–10× lower RAM) or dedicated Chromium processes (`mode="browser"`, distinct `user_data_dirs`, anchor-tab retention, stray popup sweep).
+  - Pre-compiles and shares a single native Rust `AdblockEngine` across all pool workers, supports `map()`, `run()`, streaming `iter_completed()` (`PoolStream` with `async with` early-break cleanup), per-job/per-slot proxy rotation, `retries`, `timeout`, `return_exceptions`, and automatic crash recovery (`restart_on_crash=True`).
+- **Documentation & E2E Suites**: Added [`docs/GUIDE_ADBLOCK_AND_POOL.md`](docs/GUIDE_ADBLOCK_AND_POOL.md), updated `README.md` and PEP 561 stubs (`__init__.pyi`), and added `tests/test_adblock.py`, `tests/test_concurrency.py`, and `tests/test_pool.py`.
+
+### Fixed
+- **Multithreading & Multiprocessing Concurrency (`src/browser.rs`, `src/tab.rs`, `src/lib.rs`, `src/adblock.rs`)**:
+  - Eliminated Chrome remote debugging port TOCTOU races under parallel `multiprocessing` spawns by switching to `--remote-debugging-port=0` + reading `<user_data_dir>/DevToolsActivePort`.
+  - Replaced blocking `std::thread::sleep` in browser shutdown with non-blocking `tokio::time::sleep` (`wait_graceful_or_kill_async`), isolated `adblock_stats` per `BrowserCore`, gated `Tab::get` load events on `loaderId` to ignore stale `chrome://new-tab-page/` load events, and narrowed `__aexit__` type annotations to `Literal[False]`.
+
 ## [0.4.1] - 2026-12-06
 
 ### Fixed

@@ -293,7 +293,7 @@ def _terminate_pid_tree(pid: int) -> bool:
             if not _is_pid_alive(pid):
                 return True
             time.sleep(0.05)
-        os.kill(pid, signal.SIGKILL)
+        os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
         return True
     except ProcessLookupError:
         return True

@@ -9,7 +9,7 @@ import fnmatch
 import inspect
 import json as _json
 import os
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Set, Tuple, Union
 
 
 def _match_pattern(pattern: Optional[str], url: str) -> bool:
@@ -272,7 +272,7 @@ class _RouteController:
             await self.tab.send("Fetch.disable", {})
         except Exception:
             pass
-        if self._proxy_creds is not None and hasattr(self.tab, "_restore_proxy_auth"):
+        if hasattr(self.tab, "_restore_proxy_auth"):
             try:
                 await self.tab._restore_proxy_auth()
             except Exception:
@@ -280,6 +280,50 @@ class _RouteController:
 
     async def _dispatch_pause(self, params: Dict[str, Any]) -> None:
         route = Route(self.tab, params)
+        rewritten_url: Optional[str] = None
+        if route.stage == "request" and hasattr(self.tab, "_check_adblock_request"):
+            try:
+                referer = ""
+                sec_fetch_dest = ""
+                for k, v in route.headers.items():
+                    kl = k.lower()
+                    if kl == "referer":
+                        referer = v
+                    elif kl == "sec-fetch-dest":
+                        sec_fetch_dest = v
+                decision = self.tab._check_adblock_request(
+                    route.url,
+                    referer,
+                    route.resource_type or "Other",
+                    route.method or "GET",
+                    sec_fetch_dest,
+                    str(params.get("frameId") or ""),
+                )
+                if decision:
+                    action = decision.get("action")
+                    if action == "block":
+                        await route.abort("BlockedByClient")
+                        return
+                    if action == "redirect":
+                        route.handled = True
+                        await self.tab.send(
+                            "Fetch.fulfillRequest",
+                            {
+                                "requestId": route.request_id,
+                                "responseCode": 200,
+                                "responseHeaders": [
+                                    {"name": "Content-Type", "value": decision.get("mime", "application/javascript")},
+                                    {"name": "Access-Control-Allow-Origin", "value": "*"},
+                                ],
+                                "body": decision.get("body_b64", ""),
+                            },
+                        )
+                        return
+                    if action == "rewrite" and decision.get("url"):
+                        rewritten_url = str(decision["url"])
+                        route.url = rewritten_url
+            except Exception:
+                pass
         try:
             for pattern, handler, stage in list(self.routes):
                 if stage == route.stage and _match_pattern(pattern, route.url):
@@ -295,7 +339,7 @@ class _RouteController:
                 if route.stage == "response":
                     await route.continue_response()
                 else:
-                    await route.continue_()
+                    await route.continue_(url=rewritten_url)
             except Exception:
                 pass
 
@@ -482,7 +526,7 @@ class RequestStream:
     async def __aenter__(self) -> "RequestStream":
         return self
 
-    async def __aexit__(self, *args: Any) -> bool:
+    async def __aexit__(self, *args: Any) -> Literal[False]:
         self.close()
         return False
 
@@ -527,7 +571,7 @@ class ResponseStream:
     async def __aenter__(self) -> "ResponseStream":
         return self
 
-    async def __aexit__(self, *args: Any) -> bool:
+    async def __aexit__(self, *args: Any) -> Literal[False]:
         self.close()
         return False
 

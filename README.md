@@ -18,7 +18,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](https://github.com/real-coder-xD/best-driver/blob/main/LICENSE)
 
 [Quickstart](#quickstart) · [http_tls Handoff](#synchronized-http_tls-session-handoff) · [Overview](#overview) · [Comparison](#best-driver-vs-patchright-nodriver-and-drissionpage) · [Installation](#installation) · [Locators & Shadow DOM](#smart-locators-and-shadow-dom) · [Elements](#element-handles) · [Iframes](#working-with-iframes)<br>
-[Network & Downloads](#network-interception-and-downloads) · [Sessions & Lifecycle](#cookies-storage-profiles-and-proxies) · [Popups & Events](#popups-events-and-utilities) · [Input Physics](#biological-input-physics-and-forms) · [Stealth](#stealth-and-anti-detection-architecture) · [Errors & Typing](#error-handling-and-typing) · [API Reference](#api-reference) · [Architecture](#architecture-under-the-hood) · [FAQ](#frequently-asked-questions)
+[Network & Downloads](#network-interception-and-downloads) · [Native Adblock](#native-rust-adblock-engine) · [Concurrent Pool](#concurrent-execution-browserpool-and-run_parallel) · [Sessions & Lifecycle](#cookies-storage-profiles-and-proxies) · [Popups & Events](#popups-events-and-utilities) · [Input Physics](#biological-input-physics-and-forms) · [Stealth](#stealth-and-anti-detection-architecture) · [Errors & Typing](#error-handling-and-typing) · [API Reference](#api-reference) · [Architecture](#architecture-under-the-hood) · [FAQ](#frequently-asked-questions)
 
 </div>
 
@@ -181,6 +181,7 @@ Instead of wrapping `chromedriver` over HTTP or delegating commands to a Node.js
 - `◈` **Verified Stealth — Zero `Runtime.enable` Leak & 57/57 Sannysoft Headless**: Omits `Runtime.enable` so Cloudflare/DataDome `console.debug` traps return `False`, strips `HeadlessChrome` from `User-Agent` and `Sec-CH-UA`, patches strictly on DOM prototypes (`Object.getOwnPropertyNames(navigator) == []`), isolates canvas noise via offscreen cloning, and auto-arms popups and OOPIFs before their first JavaScript statement runs.
 - `◈` **Zero-DOM-Mutation Element Handles**: `tab.ele()` and `tab.eles()` bind directly to Chromium's internal `backendNodeId`, leaving zero synthetic attributes for `MutationObserver` detectors.
 - `◈` **Unified Smart Locators, Open & Closed Shadow DOM, and Iframes**: Resolves CSS, XPath (`//`), visible text (`text:` / `t:`), and attribute shorthands (`@name=q`) across both `mode: 'open'` and `mode: 'closed'` `#shadow-root` trees, plus same-origin, nested, `srcdoc`, closed-shadow-hosted, and OOPIF iframes.
+- `◈` **Native Rust Adblock Engine (`adblock-rust`)**: GIL-free network blocking, `$redirect` surrogates, `$removeparam`, `$subdocument` iframe blocking, stealth `adoptedStyleSheets` cosmetic hiding, uBlock scriptlets (`set-constant`, `json-prune`, `json-prune-objects`, `no-window-open-if`), and ~4.7 ms binary `.dat` snapshot loading (~3.75 µs/req) — zero MITM proxy and zero JA4/stealth impact.
 - `◈` **Synchronized `http_tls` Handoff**: Built-in 1-line bridge (`tab.tls_session()`) to move seamlessly between real Chromium and Rust BoringSSL HTTP requests.
 - `◈` **100% PEP 561 Typed**: Ships `best_driver/__init__.pyi` (100% parity with the compiled runtime) and `py.typed` for complete IDE autocomplete and static checking.
 
@@ -201,6 +202,7 @@ Comparison against Python browser automation tools commonly used for anti-bot an
 | Auto Shadow DOM | `✓` Open + Closed (CDP) | `◐` Open (CSS) | `✗` No | `◐` Open (JS) |
 | Element handles | `✓` `backendNodeId` + lazy `locator()` | `✓` Locator handles | `◐` Raw CDP nodes | `◐` Node / locator refs |
 | Isolated contexts & routing | `✓` `new_context()` + `route()` + streams | `✓` Built-in | `✗` Manual CDP | `◐` `listen` only |
+| Native Rust adblock | `✓` Built-in (`adblock-rust`, `.dat`, cosmetic, scriptlets) | `✗` Manual route | `✗` None | `✗` None |
 | Popup & OOPIF stealth | `✓` Auto (`Target.setAutoAttach`) | `✓` Patched driver | `✗` Manual | `✗` Manual |
 | Synced TLS HTTP handoff | `✓` Native `tab.tls_session()` (`http_tls`) | `✗` Manual | `✗` Manual | `◐` `SessionPage` (OpenSSL) |
 | Iframe / Download / AJAX | `✓` Built-in | `✓` Built-in | `✗` Manual CDP | `✓` Built-in |
@@ -492,6 +494,186 @@ print(info["filename"], info["total_bytes"], info["path"])
 ```
 
 If you only want to configure the directory ahead of time without waiting immediately, call `abs_path = await tab.set_download_dir("./downloads")`.
+
+---
+
+## Native Rust Adblock Engine
+
+`best-driver` embeds Brave's pure-Rust [`adblock`](https://crates.io/crates/adblock) (`adblock-rust`) engine directly inside the Tokio CDP multiplexer — blocking ads, trackers, and popunders **outside the Python GIL** without MITM certificates (preserving 100% TLS/JA4 parity) and without `--load-extension`.
+
+### 1. Zero-Config Quickstart (`adblock=True`)
+
+Enable the built-in curated ruleset (major ad networks, analytics/trackers, `$redirect` surrogates, YouTube `ytInitialPlayerResponse` + cosmetic hiding, and Facebook Sponsored GraphQL/DOM filtering) in 1 argument:
+
+```python
+import asyncio
+import best_driver
+
+
+async def main() -> None:
+    async with await best_driver.start(headless=True, adblock=True) as browser:
+        tab = await browser.get("https://www.speedtest.net/", wait_until="domcontentloaded")
+        await tab.sleep(2.0)
+
+        print("Tab stats:", tab.adblock_stats())
+        # {'checked': ..., 'blocked': ..., 'redirected': ..., 'rewritten': ..., 'cosmetic_injected': ...}
+        print("Browser stats:", browser.adblock_stats())
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+### 2. Full EasyList / EasyPrivacy / uBlock Lists + Fast `.dat` Snapshots
+
+Compile community filter lists (100,000+ rules) once into a compact binary `.dat` snapshot, then reload it in **~4.7 ms** (~3.75 µs/req matching in release builds):
+
+```python
+import asyncio
+from pathlib import Path
+import best_driver
+
+
+# Compile once from EasyList / EasyPrivacy / uBlock filter files + custom rules
+engine = best_driver.AdblockEngine(
+    lists=["easylist.txt", "easyprivacy.txt", "ublock-filters.txt"],
+    rules=[
+        "||ads.example.com^",
+        "@@||ads.example.com/allowed.js$script",
+        "example.com##.promo-banner",
+        "example.com##+js(set-constant, adblockDetected, false)",
+        "example.com##+js(no-window-open-if)",
+    ],
+    include_defaults=True,
+)
+engine.save_snapshot("filters.dat")  # atomic write (safe across processes/threads)
+
+
+async def main() -> None:
+    # Fast reload (~4.7 ms) — share 1 compiled engine across browsers, contexts, and threads
+    fast_engine = best_driver.AdblockEngine.from_snapshot("filters.dat")
+
+    async with await best_driver.start(headless=True, adblock=fast_engine) as browser:
+        tab = await browser.get("https://example.com")
+        print(tab.adblock_stats())
+
+
+asyncio.run(main())
+```
+
+### 3. Per-Context Overrides, Runtime Toggling, `allow_domains`, and `tab.route()` Coexistence
+
+```python
+async with await best_driver.start(headless=True, adblock=fast_engine) as browser:
+    # Disable adblock strictly inside an isolated incognito BrowserContext
+    async with await browser.new_context(adblock=False) as clean_ctx:
+        clean_tab = await clean_ctx.get("https://example.com")
+        assert clean_tab.adblock_enabled is False
+
+    # Inherit the browser's custom engine in another context (`adblock=True` or `None`)
+    async with await browser.new_context(adblock=True) as filtered_ctx:
+        tab = await filtered_ctx.get("https://example.com")
+
+        # Whitelist specific domains (matches apex + all subdomains)
+        await tab.set_adblock(True, engine=fast_engine, allow_domains=["trusted.example.com"])
+
+        # Opt-in XHR/Fetch CDP interception (off by default to keep streaming POST APIs like YouTube Shorts 100% stall-free)
+        await tab.set_adblock(True, engine=fast_engine, intercept_xhr=True)
+
+        # Coexists seamlessly with tab.route() and authenticated proxies (Fetch.authRequired)
+        await tab.route("*/api/custom*", lambda r: r.fulfill(status=200, json={"mock": True}))
+        await tab.unroute()  # automatically hands Fetch back to the pure-Rust Tokio loop
+
+        # Disable at runtime
+        await tab.set_adblock(False)
+```
+
+### What Is Supported Under the Hood
+
+| Layer | Capabilities |
+| :--- | :--- |
+| **Network Filtering** | Full ABP / EasyList / uBlock syntax (`\|\|domain^`, `$third-party`, `$script`, `$image`, `$subdocument` via `frameId != target_id`, `@@` exceptions, `$removeparam`). |
+| **Surrogate Redirects (`$redirect`)** | Built-in `200 OK` drop-in stubs (`googlesyndication_adsbygoogle.js`, `google-analytics_analytics.js`, `google-analytics_ga.js`, `googletagmanager_gtm.js`, `googletagservices_gpt.js`, `noopjs`, `noopcss`, `noophtml`, `noopjson`, `1x1.gif`, `2x2.png`) so anti-adblock checks and callbacks do not break. Set `surrogates=False` to hard-block instead. |
+| **Cosmetic Filtering (`##`, `#@#`, `$generichide`)** | Injects domain-specific rules, `:style(...)` rules, native CSS `:has()`, and dynamic generic class/id selectors via `document.adoptedStyleSheets` — zero `MutationObserver` body mutations, works under strict `Content-Security-Policy: style-src 'none'`, and never enables `Runtime.enable`. |
+| **uBlock Scriptlets (`##+js(...)`)** | Built-in `set-constant` (with chained deep-property traps e.g. `ytInitialPlayerResponse.adPlacements`), `json-prune` (supports `{{2}}` required-path guard + `JSON.parse` & `Response.prototype.json` fast-path), `json-prune-objects` (strips Sponsored GraphQL feed edges while keeping pagination cursors), `abort-on-property-read`, `abort-on-property-write`, `no-setTimeout-if`, `no-setInterval-if`, `no-window-open-if`, `remove-attr`, `remove-class`. |
+| **Concurrency & Safety** | Thread-safe `Arc<AdblockEngine>` (`Send + Sync`, shareable across Python threads and Tokio workers), atomic `.dat` snapshot writes across OS processes, and isolated per-`Browser` and per-`Tab` stats counters. |
+
+> **Note on `intercept_xhr`:** By default (`intercept_xhr=False`), CDP `Fetch.enable` intercepts `Document`, `Script`, `Image`, `Stylesheet`, `Media`, `Font`, `Ping`, and `Other` while excluding `XHR` and `Fetch` so Chromium's `DevToolsURLLoaderInterceptor` never stalls streaming `POST` APIs (such as YouTube Shorts). Pass `intercept_xhr=True` when you explicitly need `$xhr` or `$removeparam` on in-page `fetch()` / `XMLHttpRequest` calls.
+
+---
+
+## Concurrent Execution (`BrowserPool` and `run_parallel`)
+
+Run high-concurrency scraping or multi-session automation without hand-rolling `asyncio.Semaphore`, proxy rotation, retry loops, crash recovery, or manual context cleanup:
+
+- **`mode="context"` (default):** runs `1..K` Chromium processes (`browsers=1` by default) and isolates every job inside its own fresh `BrowserContext` (separate cookies, storage, and per-job proxy rotation) — **~5–10× lower RAM** than spawning one Chrome per worker.
+- **`mode="browser"`:** runs `N` dedicated Chromium processes (supports distinct `user_data_dirs`, per-slot proxies, and full OS-process crash isolation).
+- **Shared native Rust `AdblockEngine`:** custom rules, filter lists, or `.dat` snapshots are compiled once at pool startup and shared lock-free across all browsers and contexts.
+- **Auto-recovery & zero leaks:** automatically restarts crashed Chromium slots (`restart_on_crash=True`), supports per-job `timeout` and `retries`, and disposes every tab/context cleanly even on exceptions or early loop breaks.
+
+> Full Vietnamese guide for Native Rust Adblock + `BrowserPool` / `run_parallel` / Concurrency: [`docs/GUIDE_ADBLOCK_AND_POOL.md`](docs/GUIDE_ADBLOCK_AND_POOL.md).
+
+### 1. One-Liner (`run_parallel`)
+
+```python
+import asyncio
+import best_driver
+
+
+async def fetch_title(tab: best_driver.Tab, url: str) -> str:
+    await tab.get(url, wait_until="domcontentloaded")
+    return await tab.title()
+
+
+async def main() -> None:
+    urls = [f"https://example.com/?p={i}" for i in range(20)]
+    titles = await best_driver.run_parallel(
+        urls,
+        fetch_title,
+        concurrency=5,
+        mode="context",        # or "browser" for separate Chromium processes
+        adblock=True,          # shared native Rust adblock across all workers
+        retries=1,
+        timeout=20.0,
+    )
+    print(titles)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+### 2. Reusable Pool, Proxy Rotation, Streaming (`iter_completed`), and Persistent Profiles
+
+```python
+async with best_driver.BrowserPool(
+    concurrency=6,
+    mode="context",
+    browsers=2,                                      # spread 6 contexts across 2 Chrome processes
+    adblock={"rules": ["||tracker.example^"]},       # compiled once, shared by all workers
+    proxies=["http://u1:p1@proxy1:8080", "http://u2:p2@proxy2:8080"],
+    retries=2,
+    timeout=30.0,
+) as pool:
+    # Preserve input order (return_exceptions=True keeps going if one URL fails)
+    results = await pool.map(urls, fetch_title, return_exceptions=True)
+
+    # Or stream (index, item, result) as soon as each job finishes (O(concurrency) memory)
+    async for idx, url, title in pool.iter_completed(urls, fetch_title):
+        print(idx, url, title)
+
+    print("Pool stats:", pool.stats())
+    print("Adblock stats:", pool.adblock_stats())
+
+# Dedicated Chromium processes with persistent user_data_dirs:
+async with best_driver.BrowserPool(
+    concurrency=3,
+    mode="browser",
+    user_data_dirs=["./profiles/acc1", "./profiles/acc2", "./profiles/acc3"],
+    proxies=["http://p1:8080", "http://p2:8080", "http://p3:8080"],
+) as pool:
+    results = await pool.map(tasks, run_account_job)
+```
 
 ---
 
@@ -796,10 +978,11 @@ async def start(
     keep_open: bool = False,
     start_url: Optional[str] = None,
     stealth: StealthMode = "standard",
+    adblock: Optional[AdblockOption] = None,
 ) -> Browser
 ```
 
-Launches Chromium on an OS-assigned loopback debugging port, connects a single browser-level CDP WebSocket, strips `HeadlessChrome` UA/Client Hints if running headless, and arms `Target.setAutoAttach` for popups and OOPIFs. By default `start_url=None` skips appending `about:blank` (so Chromium opens its native New Tab page, respects persistent profile restore, and avoids duplicate blank tabs when URLs or `--no-startup-window` are passed); pass `start_url="about:blank"` or `start_url="https://..."` to open a specific page on launch. `stealth` selects `"standard"` (zero-lie lazy prototype stealth + OS-consistent WebGL software fallback), `"minimal"` (zero injected JS, pure C++ flags + CDP), `"aggressive"` (adds Canvas/Audio micro-noise), or `"off"`. Set `keep_open=True` to leave Chromium running independently after `stop()`, `async with`, or Python exit.
+Launches Chromium with `--remote-debugging-port=0` (kernel-atomic port allocation via `DevToolsActivePort` for zero port races across parallel threads/processes), connects a single browser-level CDP WebSocket, strips `HeadlessChrome` UA/Client Hints if running headless, and arms `Target.setAutoAttach` for popups and OOPIFs. Pass `adblock=True`, an `AdblockEngine`, a config `dict`, a filter list / `.dat` file `Path`, or a list of ABP/uBO rules to enable native Rust adblocking across all tabs and popups. By default `start_url=None` skips appending `about:blank` (so Chromium opens its native New Tab page, respects persistent profile restore, and avoids duplicate blank tabs when URLs or `--no-startup-window` are passed); pass `start_url="about:blank"` or `start_url="https://..."` to open a specific page on launch. `stealth` selects `"standard"` (zero-lie lazy prototype stealth + OS-consistent WebGL software fallback), `"minimal"` (zero injected JS, pure C++ flags + CDP), `"aggressive"` (adds Canvas/Audio micro-noise), or `"off"`. Set `keep_open=True` to leave Chromium running independently after `stop()`, `async with`, or Python exit.
 
 #### `best_driver.connect(...)`
 
@@ -807,6 +990,7 @@ Launches Chromium on an OS-assigned loopback debugging port, connects a single b
 async def connect(
     endpoint: Union[int, str],
     proxy: Optional[str] = None,
+    adblock: Optional[AdblockOption] = None,
 ) -> Browser
 ```
 
@@ -829,6 +1013,20 @@ Safely removes stale `best_driver_profile_*` temporary directories (and optional
 
 ---
 
+### `AdblockEngine`
+
+| Member | Signature / Type | Description |
+| :--- | :--- | :--- |
+| `AdblockEngine(...)` | `(rules=None, *, lists=None, include_defaults=True)` | Compiles EasyList / EasyPrivacy / uBlock filter rules and/or `.txt`/`.dat` files into a thread-safe Rust engine. |
+| `AdblockEngine.default()` | `() -> AdblockEngine` | Returns the process-cached built-in default adblock engine. |
+| `AdblockEngine.from_snapshot()` | `(source: Union[bytes, PathLike]) -> AdblockEngine` | Deserializes a pre-compiled binary `.dat` snapshot in milliseconds. |
+| `to_snapshot()` / `save_snapshot()` | `() -> bytes` / `(path: PathLike) -> int` | Serializes to bytes or atomically writes a `.dat` snapshot file to disk. |
+| `check()` | `(url, source_url="", resource_type="Other", method="GET", surrogates=True) -> AdblockCheckResult` | Evaluates a single request URL (`allow`, `block`, `redirect`, or `rewrite`). |
+| `cosmetic_for_url()` | `(url: str) -> AdblockCosmeticPlan` | Returns domain CSS, scriptlet JS, `generichide`, and `exceptions` for `url`. |
+| `rule_count`, `stats()`, `reset_stats()` | `int` / `AdblockStats` / `None` | Compiled rule count and engine-level telemetry counters. |
+
+---
+
 ### `Browser`
 
 | Member | Signature / Type | Description |
@@ -837,6 +1035,9 @@ Safely removes stale `best_driver_profile_*` temporary directories (and optional
 | `user_data_dir` | `str` (property) | Active Chromium profile directory path. |
 | `ws_url` | `str` (property) | Browser-level CDP WebSocket URL shared by all flattened sessions. |
 | `proxy` | `Optional[str]` (property) | Proxy URL passed to `best_driver.start(proxy=...)`, or `None`. |
+| `adblock_enabled` | `bool` (property) | Whether native Rust adblocking is enabled at the browser level. |
+| `adblock_stats()` | `() -> AdblockStats` | Browser-scoped adblock counters (`checked`, `blocked`, `redirected`, `rewritten`, `cosmetic_injected`). |
+| `set_adblock()` | `async (enabled=True, *, cosmetic=True, surrogates=True, intercept_xhr=False, rules=None, lists=None, allow_domains=None, engine=None, include_defaults=True) -> None` | Enables, reconfigures, or disables native Rust adblocking across all open and future tabs. |
 | `is_alive()` | `async () -> bool` | Returns `True` if the Chromium process / CDP WebSocket is still running. |
 | `detach()` | `() -> None` | Detaches Chromium from `stop()` / `Drop` cleanup so the window stays open after Python exits. |
 | `wait_until_closed()` | `async (poll_ms: int = 250) -> None` | Awaits until the Chromium window is closed or the CDP WebSocket disconnects. |
@@ -844,7 +1045,7 @@ Safely removes stale `best_driver_profile_*` temporary directories (and optional
 | `new_tab()` | `async (url: str = "about:blank") -> Tab` | Opens a new tab via `Target.createTarget` with evasion armed before navigation. |
 | `tabs()` | `async () -> list[Tab]` | Lists all open `page` targets via `Target.getTargets`. |
 | `get()` | `async (url: str, new_tab: bool = False, wait_until: WaitUntil = "load") -> Tab` | Navigates the main tab (or a new tab if `new_tab=True`) to `url`. |
-| `new_context()` | `async (proxy=None, ..., viewport=None, locale=None, timezone=None, extra_headers=None) -> BrowserContext` | Creates an isolated incognito context with separate cookies, storage, proxy, and emulation overrides. |
+| `new_context()` | `async (proxy=None, ..., viewport=None, locale=None, timezone=None, extra_headers=None, adblock=None) -> BrowserContext` | Creates an isolated incognito context with separate cookies, storage, proxy, adblock override, and emulation overrides. |
 | `stop()` | `async () -> None` | Sends graceful `Browser.close` (up to 1.5s wait), then kills and reaps the child process (or disconnects cleanly when detached). |
 | Context manager | `async with await best_driver.start() as browser:` | Automatically calls `await browser.stop()` on block exit. |
 
@@ -856,6 +1057,18 @@ Safely removes stale `best_driver_profile_*` temporary directories (and optional
 | `add_init_script()` | `async (script: str) -> None` | Injects JavaScript before page load for all current and future tabs in this context. |
 | `main_tab()` / `new_tab()` / `tabs()` / `get()` | Same signatures as `Browser` | Opens and manages isolated tabs scoped strictly to this context. |
 | `close()` / `async with` | `async () -> None` | Disposes context via `Target.disposeBrowserContext`, wiping its tabs, cookies, and storage. |
+
+### `BrowserPool` & `run_parallel()`
+
+| Member | Signature / Type | Description |
+| :--- | :--- | :--- |
+| `BrowserPool(...)` | `(concurrency=4, *, mode="context", browsers=None, headless=True, stealth="standard", adblock=None, proxy=None, proxies=None, user_data_dirs=None, context_kwargs=None, retries=0, retry_delay=0.5, timeout=None, restart_on_crash=True)` | Managed concurrent pool over isolated `BrowserContext`s (`mode="context"`) or dedicated Chromium processes (`mode="browser"`). |
+| `start()` / `stop()` / `async with` | `async () -> BrowserPool` / `async () -> None` | Launches or cleanly closes all Chromium slots in the pool (pre-compiling any custom `adblock` config once). |
+| `run()` | `async (fn: Callable[[Tab], Awaitable[R]], *, retries=None, timeout=None) -> R` | Runs a single async job `fn(tab)` on the next available worker. |
+| `map()` | `async (items, fn: Callable[[Tab, T], Awaitable[R]], *, return_exceptions=False, retries=None, timeout=None) -> list[R]` | Runs `fn(tab, item)` concurrently up to `concurrency` in O(`concurrency`) memory, preserving input order. |
+| `iter_completed()` | `async (items, fn, *, return_exceptions=False, retries=None, timeout=None) -> AsyncIterator[tuple[int, T, R]]` | Streams `(index, item, result)` tuples as jobs finish; early `break` cancels active workers and disposes tabs/contexts. |
+| `stats()` / `adblock_stats()` | `() -> PoolStats` / `() -> AdblockStats` | Live job counters (`submitted`, `completed`, `failed`, `retried`, `restarts`, `active`, `browsers`) and aggregated adblock totals across the pool. |
+| `run_parallel()` | `async (items, fn, *, concurrency=4, mode="context", ..., return_exceptions=False) -> list[R]` | One-shot shortcut that opens a `BrowserPool`, executes `map()`, and closes all browsers automatically. |
 
 ---
 
@@ -958,6 +1171,7 @@ Safely removes stale `best_driver_profile_*` temporary directories (and optional
 | :--- | :--- | :--- |
 | `wait_for_response()` | `async (url_pattern: str, timeout_ms: int = 30000) -> NetworkResponse` | Captures matching HTTP response headers and decoded body after transfer completes. |
 | `set_extra_headers()` / `block_urls()` / `set_cache_disabled()` | `async (...) -> None` | Extra HTTP headers, URL wildcard blocking, and cache toggling. |
+| `adblock_enabled` / `adblock_stats()` / `set_adblock()` | `bool` / `AdblockStats` / `async (...) -> None` | Inspects per-tab adblock status/stats or toggles/reconfigures native Rust adblocking at runtime. |
 | `set_cookie()` / `cookies()` / `get_cookies()` / `set_cookies()` | `async (...) -> ...` | Single-cookie helper, bulk read/write cookie APIs. |
 | `delete_cookies()` / `clear_cookies()` / `save_cookies()` / `load_cookies()` | `async (...) -> ...` | Delete, clear, and JSON file cookie persistence. |
 | `storage_get()` / `storage_set()` / `storage_clear()` | `async (..., session: bool = False) -> ...` | `localStorage` and `sessionStorage` manipulation. |
@@ -1009,6 +1223,7 @@ Safely removes stale `best_driver_profile_*` temporary directories (and optional
 
 | File | Responsibility |
 | :--- | :--- |
+| `src/adblock.rs` | Native Brave `adblock-rust` engine (`Send + Sync`), curated default EasyList/YouTube/Facebook rules, built-in `$redirect` surrogates, uBlock scriptlets (`set-constant`, `json-prune`, `json-prune-objects`, `no-window-open-if`), `adoptedStyleSheets` cosmetic injector, and atomic `.dat` snapshots. |
 | `src/cdp.rs` | Single browser-level `CdpConnection` WebSocket multiplexer, lightweight `CdpSession` per `sessionId`, and session-filtered `SessionEventRx`. |
 | `src/browser.rs` | Chromium process launcher, pure-Tokio `TcpStream` `/json/version` discovery (`Content-Length` framed), headless UA/Client Hints builder, graceful shutdown + RAII temp profile cleanup. |
 | `src/tab.rs` | Per-tab and per-iframe controller (without `Runtime.enable`): navigation, waiting, native `backendNodeId` element ops, closed Shadow DOM fallback, iframe scoping, download manager, network sniffer, proxy auth, cookies, storage, and capture. |

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any, Dict, Iterable, List, Literal, Optional, Set
 
 _RUNTIME_REFS: Dict[str, int] = {}
 _RUNTIME_LOCKS: Dict[str, asyncio.Lock] = {}
@@ -202,7 +202,7 @@ class ConsoleStream:
         await self._ensure_started()
         return self
 
-    async def __aexit__(self, *args: Any) -> bool:
+    async def __aexit__(self, *args: Any) -> Literal[False]:
         await self.aclose()
         return False
 
@@ -255,7 +255,7 @@ class PageErrorStream:
         await self._ensure_started()
         return self
 
-    async def __aexit__(self, *args: Any) -> bool:
+    async def __aexit__(self, *args: Any) -> Literal[False]:
         await self.aclose()
         return False
 
@@ -288,7 +288,7 @@ class CrashStream:
     async def __aenter__(self) -> "CrashStream":
         return self
 
-    async def __aexit__(self, *args: Any) -> bool:
+    async def __aexit__(self, *args: Any) -> Literal[False]:
         self.close()
         return False
 
@@ -340,7 +340,7 @@ class PopupStream:
     async def __aenter__(self) -> "PopupStream":
         return self
 
-    async def __aexit__(self, *args: Any) -> bool:
+    async def __aexit__(self, *args: Any) -> Literal[False]:
         self.close()
         return False
 
@@ -390,7 +390,7 @@ class PopupExpectation:
         self._task = asyncio.create_task(self._wait())
         return self
 
-    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> Literal[False]:
         if exc_type is not None:
             if self._stream is not None:
                 self._stream.close()

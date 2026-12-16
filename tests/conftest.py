@@ -5,13 +5,13 @@ from __future__ import annotations
 import http.server
 import json
 import threading
-from typing import Iterator
+from typing import Any, Iterator
 
 import pytest
 
 
 class _FixtureHandler(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *args) -> None:
+    def log_message(self, format: str, *args: Any) -> None:
         return
 
     def do_GET(self) -> None:

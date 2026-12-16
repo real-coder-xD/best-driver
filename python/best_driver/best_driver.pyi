@@ -6,6 +6,7 @@ docstrings without falling back to binary `.pyd`/`.so` skeletons.
 """
 
 from . import (
+    AdblockEngine as AdblockEngine,
     Browser as Browser,
     BrowserContext as BrowserContext,
     Element as Element,
@@ -16,6 +17,7 @@ from . import (
 )
 
 __all__ = [
+    "AdblockEngine",
     "Browser",
     "BrowserContext",
     "Element",

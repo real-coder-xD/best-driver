@@ -8,6 +8,7 @@ use std::sync::{Arc, Weak};
 use tokio::sync::{watch, Mutex, OnceCell};
 use tokio::task::JoinHandle;
 
+mod adblock;
 mod browser;
 mod cdp;
 mod error;
@@ -15,6 +16,7 @@ mod input;
 mod locator;
 mod tab;
 
+use adblock::{AdblockAction, AdblockConfig, AdblockEngine, AdblockStats};
 use browser::{build_headless_ua_override, resolve_cdp_ws_url, BrowserProcess};
 use cdp::{CdpConnection, SessionEventRx};
 use error::{DriverError, DriverResult};
@@ -179,6 +181,8 @@ struct ContextOptions {
     timezone: Option<String>,
     extra_headers: Option<Value>,
     init_scripts: Arc<Mutex<Vec<String>>>,
+    /// `None` = inherit browser adblock, `Some(None)` = force off, `Some(Some(cfg))` = custom config.
+    adblock: Option<Option<AdblockConfig>>,
 }
 
 impl ContextOptions {
@@ -352,6 +356,8 @@ pub struct BrowserCore {
     context_configs: ContextConfigMap,
     headless_ua: Option<Value>,
     stealth: StealthMode,
+    adblock: Arc<std::sync::Mutex<Option<AdblockConfig>>>,
+    adblock_stats: Arc<AdblockStats>,
     proxy: Option<String>,
     proxy_auth: Option<ProxyAuth>,
     auto_attach_task: Mutex<Option<JoinHandle<()>>>,
@@ -419,6 +425,7 @@ impl BrowserCore {
         keep_open: bool,
         start_url: Option<String>,
         stealth: StealthMode,
+        adblock: Option<AdblockConfig>,
     ) -> DriverResult<Self> {
         let mut args = extra_args.unwrap_or_default();
         let raw_proxy = proxy.clone();
@@ -433,6 +440,11 @@ impl BrowserCore {
             proxy_auth = auth;
         }
         let detached = Arc::new(AtomicBool::new(keep_open));
+        let start_url_wait = start_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("about:blank"))
+            .map(str::to_string);
         let proc = BrowserProcess::launch(
             headless,
             user_data_dir,
@@ -446,16 +458,49 @@ impl BrowserCore {
         let ws_url = proc.ws_url.clone();
         let user_data_dir = proc.user_data_dir.to_string_lossy().to_string();
 
-        Self::from_parts(Some(proc), port, user_data_dir, ws_url, raw_proxy, proxy_auth, detached, stealth).await
+        let core = Self::from_parts(
+            Some(proc),
+            port,
+            user_data_dir,
+            ws_url,
+            raw_proxy,
+            proxy_auth,
+            detached,
+            stealth,
+            adblock,
+        )
+        .await?;
+
+        // When an explicit `start_url` was requested, wait briefly for the initial tab to leave
+        // `about:blank` and finish `domcontentloaded` so callers immediately see the loaded page.
+        if start_url_wait.is_some() {
+            if let Ok(tab) = core.main_tab().await {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                while tokio::time::Instant::now() < deadline {
+                    if let Ok(u) = tab.current_url().await {
+                        if !u.is_empty() && u != "about:blank" {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                }
+                let _ = tab.wait_for_load("domcontentloaded", 5000).await;
+            }
+        }
+        Ok(core)
     }
 
-    async fn connect_existing(endpoint: &str, proxy: Option<String>) -> DriverResult<Self> {
+    async fn connect_existing(
+        endpoint: &str,
+        proxy: Option<String>,
+        adblock: Option<AdblockConfig>,
+    ) -> DriverResult<Self> {
         let (ws_url, port) = resolve_cdp_ws_url(endpoint).await?;
         let raw_proxy = proxy.clone();
         let proxy_auth = proxy.as_deref().and_then(|p| split_proxy(p).1);
         // Externally launched browsers are always detached so stop()/Drop never kill them
         let detached = Arc::new(AtomicBool::new(true));
-        Self::from_parts(None, port, String::new(), ws_url, raw_proxy, proxy_auth, detached, StealthMode::Standard).await
+        Self::from_parts(None, port, String::new(), ws_url, raw_proxy, proxy_auth, detached, StealthMode::Standard, adblock).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -468,6 +513,7 @@ impl BrowserCore {
         proxy_auth: Option<ProxyAuth>,
         detached: Arc<AtomicBool>,
         stealth: StealthMode,
+        adblock: Option<AdblockConfig>,
     ) -> DriverResult<Self> {
         // Single browser-level CDP WebSocket shared by all tabs, popups, and OOPIF iframes
         let conn = CdpConnection::connect(&ws_url).await?;
@@ -694,6 +740,8 @@ impl BrowserCore {
             )
             .await;
 
+        let adblock_stats = Arc::new(AdblockStats::default());
+        let bound_adblock = adblock.map(|c| c.with_parent_stats(Arc::clone(&adblock_stats)));
         Ok(Self {
             process: Mutex::new(proc),
             conn,
@@ -707,6 +755,8 @@ impl BrowserCore {
             context_configs,
             headless_ua,
             stealth,
+            adblock: Arc::new(std::sync::Mutex::new(bound_adblock)),
+            adblock_stats,
             proxy: raw_proxy,
             proxy_auth,
             auto_attach_task: Mutex::new(Some(auto_attach_task)),
@@ -732,7 +782,7 @@ impl BrowserCore {
     }
 
     async fn attach(&self, target_id: String) -> DriverResult<Arc<Tab>> {
-        self.attach_with_context(target_id, None, None, None).await
+        self.attach_with_context(target_id, None, None, None, None).await
     }
 
     async fn attach_with_context(
@@ -741,6 +791,7 @@ impl BrowserCore {
         proxy_override: Option<String>,
         proxy_auth_override: Option<ProxyAuth>,
         browser_context_id: Option<String>,
+        adblock_override: Option<Option<AdblockConfig>>,
     ) -> DriverResult<Arc<Tab>> {
         // Reuse auto-attached flattened session if present; otherwise attach via Target.attachToTarget(flatten: true)
         let session_id = match self.sessions_by_target.lock().await.get(&target_id).cloned() {
@@ -780,15 +831,45 @@ impl BrowserCore {
 
         let effective_proxy = proxy_override.or_else(|| self.proxy.clone());
         let effective_auth = proxy_auth_override.or_else(|| self.proxy_auth.clone());
+        let effective_adblock = match adblock_override {
+            Some(explicit) => explicit.map(|c| c.with_parent_stats(Arc::clone(&self.adblock_stats)).for_tab()),
+            None => self
+                .adblock
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|c| c.for_tab())),
+        };
 
         let session = self.conn.session(session_id);
         let tab = Tab::new(target_id.clone(), session, effective_proxy, browser_context_id).await?;
-        if let Some(a) = effective_auth {
-            tab.enable_proxy_auth(a.user, a.pass).await?;
-        }
+        tab.init_fetch_pipeline(
+            effective_auth.map(|a| (a.user, a.pass)),
+            effective_adblock,
+        )
+        .await?;
         let tab = Arc::new(tab);
         self.tabs.lock().await.insert(target_id, Arc::clone(&tab));
         Ok(tab)
+    }
+
+    async fn set_adblock(&self, config: Option<AdblockConfig>) -> DriverResult<()> {
+        let bound = config.map(|c| c.with_parent_stats(Arc::clone(&self.adblock_stats)));
+        if let Ok(mut g) = self.adblock.lock() {
+            *g = bound.clone();
+        }
+        let open_tabs: Vec<Arc<Tab>> = self.tabs.lock().await.values().cloned().collect();
+        for t in open_tabs {
+            let _ = t.set_adblock(bound.as_ref().map(|c| c.for_tab())).await;
+        }
+        Ok(())
+    }
+
+    fn adblock_enabled(&self) -> bool {
+        self.adblock.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    fn adblock_stats(&self) -> Value {
+        self.adblock_stats.snapshot()
     }
 
     async fn create_context(
@@ -849,7 +930,13 @@ impl BrowserCore {
             tid
         };
         let tab = self
-            .attach_with_context(target_id, proxy, proxy_auth, Some(ctx_id.to_string()))
+            .attach_with_context(
+                target_id,
+                proxy,
+                proxy_auth,
+                Some(ctx_id.to_string()),
+                opts.adblock.clone(),
+            )
             .await?;
         opts.apply_to_tab(&tab).await?;
         if url != "about:blank" {
@@ -893,6 +980,7 @@ impl BrowserCore {
                             proxy.clone(),
                             proxy_auth.clone(),
                             Some(ctx_id.to_string()),
+                            opts.adblock.clone(),
                         )
                         .await?;
                     let _ = opts.apply_to_tab(&tab).await;
@@ -920,9 +1008,16 @@ impl BrowserCore {
             Some((p, a, o)) => (p, a, Some(o)),
             None => (None, None, None),
         };
+        let adblock_override = opts.as_ref().and_then(|o| o.adblock.clone());
         let effective_cid = if opts.is_some() { browser_context_id } else { None };
         let tab = self
-            .attach_with_context(target_id, proxy_override, auth_override, effective_cid)
+            .attach_with_context(
+                target_id,
+                proxy_override,
+                auth_override,
+                effective_cid,
+                adblock_override,
+            )
             .await?;
         if let Some(o) = opts {
             let _ = o.apply_to_tab(&tab).await;
@@ -1106,7 +1201,8 @@ impl BrowserCore {
         .await;
         self.conn.close();
         if let Some(mut proc) = self.process.lock().await.take() {
-            proc.wait_graceful_or_kill(std::time::Duration::from_millis(1500));
+            proc.wait_graceful_or_kill_async(std::time::Duration::from_millis(1500))
+                .await;
         }
         sids
     }
@@ -2238,6 +2334,79 @@ impl PyTab {
         fut!(py, self.inner, |t| t.restore_proxy_auth().await)
     }
 
+    #[getter]
+    fn adblock_enabled(&self) -> bool {
+        self.inner.adblock_enabled()
+    }
+
+    fn adblock_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        value_to_py(py, &self.inner.adblock_stats())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        enabled=true,
+        *,
+        cosmetic=true,
+        surrogates=true,
+        intercept_xhr=false,
+        rules=None,
+        lists=None,
+        allow_domains=None,
+        engine=None,
+        include_defaults=true
+    ))]
+    fn set_adblock<'py>(
+        &self,
+        py: Python<'py>,
+        enabled: bool,
+        cosmetic: bool,
+        surrogates: bool,
+        intercept_xhr: bool,
+        rules: Option<&Bound<'py, PyAny>>,
+        lists: Option<&Bound<'py, PyAny>>,
+        allow_domains: Option<Vec<String>>,
+        engine: Option<PyRef<'py, PyAdblockEngine>>,
+        include_defaults: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let cfg = if !enabled {
+            None
+        } else {
+            Some(build_adblock_config(
+                cosmetic,
+                surrogates,
+                intercept_xhr,
+                rules,
+                lists,
+                allow_domains.unwrap_or_default(),
+                engine.as_deref(),
+                include_defaults,
+            )?)
+        };
+        fut!(py, self.inner, |t| t.set_adblock(cfg).await)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (url, referer="".to_string(), resource_type="Other".to_string(), method="GET".to_string(), sec_fetch_dest="".to_string(), frame_id="".to_string()))]
+    fn _check_adblock_request<'py>(
+        &self,
+        py: Python<'py>,
+        url: String,
+        referer: String,
+        resource_type: String,
+        method: String,
+        sec_fetch_dest: String,
+        frame_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        match self
+            .inner
+            .check_adblock_for_route(&url, &referer, &resource_type, &method, &sec_fetch_dest, &frame_id)
+        {
+            Some(v) => value_to_py(py, &v),
+            None => Ok(py.None().into_bound(py)),
+        }
+    }
+
     #[pyo3(signature = (url_pattern, handler, stage="request".to_string()))]
     fn route<'py>(
         slf: Py<Self>,
@@ -2695,6 +2864,58 @@ impl PyBrowser {
         self.inner.proxy.clone()
     }
 
+    #[getter]
+    fn adblock_enabled(&self) -> bool {
+        self.inner.adblock_enabled()
+    }
+
+    fn adblock_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        value_to_py(py, &self.inner.adblock_stats())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        enabled=true,
+        *,
+        cosmetic=true,
+        surrogates=true,
+        intercept_xhr=false,
+        rules=None,
+        lists=None,
+        allow_domains=None,
+        engine=None,
+        include_defaults=true
+    ))]
+    fn set_adblock<'py>(
+        &self,
+        py: Python<'py>,
+        enabled: bool,
+        cosmetic: bool,
+        surrogates: bool,
+        intercept_xhr: bool,
+        rules: Option<&Bound<'py, PyAny>>,
+        lists: Option<&Bound<'py, PyAny>>,
+        allow_domains: Option<Vec<String>>,
+        engine: Option<PyRef<'py, PyAdblockEngine>>,
+        include_defaults: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let cfg = if !enabled {
+            None
+        } else {
+            Some(build_adblock_config(
+                cosmetic,
+                surrogates,
+                intercept_xhr,
+                rules,
+                lists,
+                allow_domains.unwrap_or_default(),
+                engine.as_deref(),
+                include_defaults,
+            )?)
+        };
+        fut!(py, self.inner, |c| c.set_adblock(cfg).await)
+    }
+
     fn is_alive<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         fut!(py, self.inner, |c| Ok::<bool, DriverError>(c.is_alive().await))
     }
@@ -2768,7 +2989,8 @@ impl PyBrowser {
         viewport=None,
         locale=None,
         timezone=None,
-        extra_headers=None
+        extra_headers=None,
+        adblock=None
     ))]
     fn new_context<'py>(
         &self,
@@ -2782,6 +3004,7 @@ impl PyBrowser {
         locale: Option<String>,
         timezone: Option<String>,
         extra_headers: Option<&Bound<'py, PyAny>>,
+        adblock: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let parsed_vp = match viewport {
             Some(d) => {
@@ -2811,6 +3034,23 @@ impl PyBrowser {
             Some(h) => Some(py_to_value(h)?),
             None => None,
         };
+        let parsed_adblock: Option<Option<AdblockConfig>> = match adblock {
+            None => None,
+            Some(v) if v.is_none() => None,
+            // When caller passes `adblock=True` to `new_context`, inherit the browser's active engine
+            // if one is configured (so custom browser rules aren't silently replaced by DEFAULT_ENGINE).
+            Some(v) if v.extract::<bool>().ok() == Some(true) => {
+                let inherited = self
+                    .inner
+                    .adblock
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .unwrap_or_else(AdblockConfig::default_config);
+                Some(Some(inherited))
+            }
+            Some(v) => Some(parse_adblock_arg(Some(v))?),
+        };
         let opts = ContextOptions {
             user_agent,
             accept_language,
@@ -2820,6 +3060,7 @@ impl PyBrowser {
             timezone,
             extra_headers: parsed_headers,
             init_scripts: Arc::new(Mutex::new(Vec::new())),
+            adblock: parsed_adblock,
         };
         let b = Arc::clone(&self.inner);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -2870,10 +3111,305 @@ impl PyBrowser {
     }
 }
 
+// ───────────────────────────── AdblockEngine ─────────────────────────────
+
+fn extract_str_or_list(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<String>> {
+    let Some(v) = obj else {
+        return Ok(Vec::new());
+    };
+    if v.is_none() {
+        return Ok(Vec::new());
+    }
+    if let Ok(s) = v.extract::<String>() {
+        return Ok(vec![s]);
+    }
+    let mut out = Vec::new();
+    for item in v.try_iter()? {
+        out.push(item?.extract::<String>()?);
+    }
+    Ok(out)
+}
+
+fn extract_path_or_list(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<String>> {
+    let Some(v) = obj else {
+        return Ok(Vec::new());
+    };
+    if v.is_none() {
+        return Ok(Vec::new());
+    }
+    if let Ok(p) = py_to_path(v) {
+        return Ok(vec![p]);
+    }
+    let mut out = Vec::new();
+    for item in v.try_iter()? {
+        out.push(py_to_path(&item?)?);
+    }
+    Ok(out)
+}
+
+#[pyclass(name = "AdblockEngine")]
+pub struct PyAdblockEngine {
+    inner: Arc<AdblockEngine>,
+}
+
+#[pymethods]
+impl PyAdblockEngine {
+    #[new]
+    #[pyo3(signature = (rules=None, *, lists=None, include_defaults=true))]
+    fn new(
+        rules: Option<&Bound<'_, PyAny>>,
+        lists: Option<&Bound<'_, PyAny>>,
+        include_defaults: bool,
+    ) -> PyResult<Self> {
+        let rule_texts = extract_str_or_list(rules)?;
+        let list_paths = extract_path_or_list(lists)?;
+
+        let engine = if !list_paths.is_empty() && rule_texts.is_empty() {
+            Arc::new(AdblockEngine::from_files(&list_paths, include_defaults).map_err(rt)?)
+        } else if !list_paths.is_empty() {
+            let mut combined = Vec::with_capacity(list_paths.len() + rule_texts.len());
+            for path in &list_paths {
+                let raw = std::fs::read_to_string(path).map_err(|e| {
+                    rt(DriverError::Io(format!("Lỗi đọc filter list '{}': {}", path, e)))
+                })?;
+                combined.push(raw);
+            }
+            combined.extend(rule_texts);
+            Arc::new(AdblockEngine::from_filter_texts(&combined, include_defaults))
+        } else if rule_texts.is_empty() && include_defaults {
+            AdblockEngine::default_engine()
+        } else {
+            Arc::new(AdblockEngine::from_filter_texts(&rule_texts, include_defaults))
+        };
+
+        Ok(Self { inner: engine })
+    }
+
+    #[staticmethod]
+    fn default() -> Self {
+        Self {
+            inner: AdblockEngine::default_engine(),
+        }
+    }
+
+    #[staticmethod]
+    fn from_snapshot(source: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let bytes: Vec<u8> = if let Ok(b) = source.extract::<Vec<u8>>() {
+            b
+        } else {
+            let path = py_to_path(source)?;
+            std::fs::read(&path).map_err(|e| {
+                rt(DriverError::Io(format!("Lỗi đọc adblock snapshot '{}': {}", path, e)))
+            })?
+        };
+        let eng = AdblockEngine::from_snapshot(&bytes).map_err(rt)?;
+        Ok(Self {
+            inner: Arc::new(eng),
+        })
+    }
+
+    fn to_snapshot(&self) -> PyBin {
+        PyBin(self.inner.to_snapshot())
+    }
+
+    fn save_snapshot(&self, path: &Bound<'_, PyAny>) -> PyResult<usize> {
+        let p = py_to_path(path)?;
+        self.inner.save_snapshot(&p).map_err(rt)
+    }
+
+    #[getter]
+    fn rule_count(&self) -> usize {
+        self.inner.rule_count()
+    }
+
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        value_to_py(py, &self.inner.stats())
+    }
+
+    fn reset_stats(&self) {
+        self.inner.reset_stats();
+    }
+
+    #[pyo3(signature = (url, source_url="".to_string(), resource_type="Other".to_string(), method="GET".to_string(), surrogates=true))]
+    fn check<'py>(
+        &self,
+        py: Python<'py>,
+        url: String,
+        source_url: String,
+        resource_type: String,
+        method: String,
+        surrogates: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let val = match self
+            .inner
+            .check_request(&url, &source_url, &resource_type, &method, surrogates)
+        {
+            AdblockAction::Allow => json!({ "action": "allow", "blocked": false }),
+            AdblockAction::Block => json!({ "action": "block", "blocked": true }),
+            AdblockAction::Redirect { mime, body_b64 } => json!({
+                "action": "redirect",
+                "blocked": true,
+                "mime": mime,
+                "body_b64": body_b64,
+            }),
+            AdblockAction::RewriteUrl { new_url } => json!({
+                "action": "rewrite",
+                "blocked": false,
+                "url": new_url,
+            }),
+        };
+        value_to_py(py, &val)
+    }
+
+    fn cosmetic_for_url<'py>(&self, py: Python<'py>, url: String) -> PyResult<Bound<'py, PyAny>> {
+        let plan = self.inner.cosmetic_for_url(&url);
+        let exceptions: Vec<String> = plan.exceptions.into_iter().collect();
+        value_to_py(
+            py,
+            &json!({
+                "css": plan.css,
+                "scriptlet_js": plan.scriptlet_js,
+                "generichide": plan.generichide,
+                "exceptions": exceptions,
+            }),
+        )
+    }
+
+    fn __repr__(&self) -> String {
+        format!("<AdblockEngine rules={}>", self.inner.rule_count())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_adblock_config(
+    cosmetic: bool,
+    surrogates: bool,
+    intercept_xhr: bool,
+    rules: Option<&Bound<'_, PyAny>>,
+    lists: Option<&Bound<'_, PyAny>>,
+    allow_domains: Vec<String>,
+    engine: Option<&PyAdblockEngine>,
+    include_defaults: bool,
+) -> PyResult<AdblockConfig> {
+    let eng_arc = if let Some(e) = engine {
+        Arc::clone(&e.inner)
+    } else {
+        let built = PyAdblockEngine::new(rules, lists, include_defaults)?;
+        built.inner
+    };
+    Ok(AdblockConfig::new(eng_arc, cosmetic, surrogates, allow_domains)
+        .with_intercept_xhr(intercept_xhr))
+}
+
+fn parse_adblock_arg(arg: Option<&Bound<'_, PyAny>>) -> PyResult<Option<AdblockConfig>> {
+    let Some(v) = arg else {
+        return Ok(None);
+    };
+    if v.is_none() {
+        return Ok(None);
+    }
+    if let Ok(b) = v.extract::<bool>() {
+        return Ok(if b {
+            Some(AdblockConfig::default_config())
+        } else {
+            None
+        });
+    }
+    if let Ok(eng) = v.extract::<PyRef<'_, PyAdblockEngine>>() {
+        return Ok(Some(AdblockConfig::new(
+            Arc::clone(&eng.inner),
+            true,
+            true,
+            Vec::new(),
+        )));
+    }
+    if let Ok(d) = v.cast::<PyDict>() {
+        let enabled: bool = d
+            .get_item("enabled")?
+            .map(|x| x.extract())
+            .transpose()?
+            .unwrap_or(true);
+        if !enabled {
+            return Ok(None);
+        }
+        let cosmetic: bool = d
+            .get_item("cosmetic")?
+            .map(|x| x.extract())
+            .transpose()?
+            .unwrap_or(true);
+        let surrogates: bool = d
+            .get_item("surrogates")?
+            .map(|x| x.extract())
+            .transpose()?
+            .unwrap_or(true);
+        let intercept_xhr: bool = d
+            .get_item("intercept_xhr")?
+            .map(|x| x.extract())
+            .transpose()?
+            .unwrap_or(false);
+        let include_defaults: bool = d
+            .get_item("include_defaults")?
+            .map(|x| x.extract())
+            .transpose()?
+            .unwrap_or(true);
+        let allow_domains: Vec<String> = d
+            .get_item("allow_domains")?
+            .map(|x| extract_str_or_list(Some(&x)))
+            .transpose()?
+            .unwrap_or_default();
+        let rules_item = d.get_item("rules")?;
+        let lists_item = d.get_item("lists")?;
+        let engine_item = d.get_item("engine")?;
+        let eng_ref: Option<PyRef<'_, PyAdblockEngine>> = match engine_item {
+            Some(ref obj) if !obj.is_none() => Some(obj.extract()?),
+            _ => None,
+        };
+        return Ok(Some(build_adblock_config(
+            cosmetic,
+            surrogates,
+            intercept_xhr,
+            rules_item.as_ref(),
+            lists_item.as_ref(),
+            allow_domains,
+            eng_ref.as_deref(),
+            include_defaults,
+        )?));
+    }
+    // Dedicated os.PathLike (e.g. pathlib.Path): always load as a file so missing paths error cleanly
+    if v.extract::<String>().is_err() {
+        if let Ok(p) = py_to_path(v) {
+            let is_dat = std::path::Path::new(&p)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("dat"))
+                .unwrap_or(false);
+            let eng = Arc::new(AdblockEngine::from_files(&[p], !is_dat).map_err(rt)?);
+            return Ok(Some(AdblockConfig::new(eng, true, true, Vec::new())));
+        }
+    }
+    // Plain str: existing file path (or `.dat` path) loads from disk; otherwise parse as inline filter text
+    if let Ok(s) = v.extract::<String>() {
+        let is_dat = std::path::Path::new(&s)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("dat"))
+            .unwrap_or(false);
+        if is_dat || std::path::Path::new(&s).is_file() {
+            let eng = Arc::new(AdblockEngine::from_files(&[s], !is_dat).map_err(rt)?);
+            return Ok(Some(AdblockConfig::new(eng, true, true, Vec::new())));
+        }
+        let eng = Arc::new(AdblockEngine::from_filter_texts(&[s], true));
+        return Ok(Some(AdblockConfig::new(eng, true, true, Vec::new())));
+    }
+    let rules = extract_str_or_list(Some(v))?;
+    let eng = Arc::new(AdblockEngine::from_filter_texts(&rules, true));
+    Ok(Some(AdblockConfig::new(eng, true, true, Vec::new())))
+}
+
 /// Launch a browser over a single flattened browser-level CDP WebSocket.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (headless=false, user_data_dir=None, browser_path=None, extra_args=None, proxy=None, keep_open=false, start_url=None, stealth="standard".to_string()))]
+#[pyo3(signature = (headless=false, user_data_dir=None, browser_path=None, extra_args=None, proxy=None, keep_open=false, start_url=None, stealth="standard".to_string(), adblock=None))]
 fn start<'py>(
     py: Python<'py>,
     headless: bool,
@@ -2884,10 +3420,12 @@ fn start<'py>(
     keep_open: bool,
     start_url: Option<String>,
     stealth: String,
+    adblock: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let data_dir = py_to_opt_path(user_data_dir)?;
     let bin_path = py_to_opt_path(browser_path)?;
     let stealth_mode = StealthMode::parse(&stealth).map_err(rt)?;
+    let adblock_cfg = parse_adblock_arg(adblock)?;
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
         let core = BrowserCore::launch(
             headless,
@@ -2898,6 +3436,7 @@ fn start<'py>(
             keep_open,
             start_url,
             stealth_mode,
+            adblock_cfg,
         )
         .await
         .map_err(rt)?;
@@ -2909,11 +3448,12 @@ fn start<'py>(
 
 /// Connect to an already-running Chromium instance over CDP (`port`, `"http://host:port"`, or `"ws://..."`).
 #[pyfunction]
-#[pyo3(signature = (endpoint, proxy=None))]
+#[pyo3(signature = (endpoint, proxy=None, adblock=None))]
 fn connect<'py>(
     py: Python<'py>,
     endpoint: &Bound<'py, PyAny>,
     proxy: Option<String>,
+    adblock: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let ep: String = if let Ok(p) = endpoint.extract::<u16>() {
         p.to_string()
@@ -2924,8 +3464,11 @@ fn connect<'py>(
             "endpoint phải là số port (int) hoặc chuỗi URL/host:port (str)".to_string(),
         )));
     };
+    let adblock_cfg = parse_adblock_arg(adblock)?;
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
-        let core = BrowserCore::connect_existing(&ep, proxy).await.map_err(rt)?;
+        let core = BrowserCore::connect_existing(&ep, proxy, adblock_cfg)
+            .await
+            .map_err(rt)?;
         Ok(PyBrowser {
             inner: Arc::new(core),
         })
@@ -2934,6 +3477,7 @@ fn connect<'py>(
 
 #[pymodule]
 fn best_driver(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyAdblockEngine>()?;
     m.add_class::<PyBrowser>()?;
     m.add_class::<PyBrowserContext>()?;
     m.add_class::<PyTab>()?;

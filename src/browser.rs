@@ -1,5 +1,4 @@
 // src/browser.rs — Rust 2021: Chromium process launcher + pure-Tokio loopback DevTools discovery (zero reqwest/TLS)
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -305,11 +304,20 @@ impl BrowserProcess {
             })
     }
 
-    pub fn get_free_port() -> u16 {
-        TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .map(|a| a.port())
-            .unwrap_or(9222)
+    /// Parses `<user_data_dir>/DevToolsActivePort` written atomically by Chromium when launched with
+    /// `--remote-debugging-port=0` (line 1 = bound port, line 2 = `/devtools/browser/<uuid>`).
+    fn read_devtools_active_port(data_dir: &std::path::Path) -> Option<(u16, String)> {
+        let content = std::fs::read_to_string(data_dir.join("DevToolsActivePort")).ok()?;
+        let mut lines = content.lines().map(str::trim).filter(|l| !l.is_empty());
+        let port: u16 = lines.next()?.parse().ok()?;
+        if port == 0 {
+            return None;
+        }
+        let ws_path = lines.next()?;
+        if !ws_path.starts_with('/') {
+            return None;
+        }
+        Some((port, format!("ws://127.0.0.1:{}{}", port, ws_path)))
     }
 
     pub async fn launch(
@@ -321,7 +329,6 @@ impl BrowserProcess {
         start_url: Option<String>,
     ) -> DriverResult<Self> {
         let binary = Self::find_chrome(browser_path.as_deref())?;
-        let port = Self::get_free_port();
 
         let (temp_dir, data_dir) = match user_data_dir {
             Some(d) => (None, PathBuf::from(d)),
@@ -335,8 +342,21 @@ impl BrowserProcess {
             }
         };
 
+        // Check whether caller explicitly pinned `--remote-debugging-port=N` in `extra_args`.
+        // Otherwise use `--remote-debugging-port=0` so Chromium's own kernel bind avoids TOCTOU port races
+        // across concurrent threads and OS processes.
+        let explicit_port: Option<u16> = extra_args.as_ref().and_then(|list| {
+            list.iter().find_map(|a| {
+                a.strip_prefix("--remote-debugging-port=")
+                    .and_then(|v| v.trim().parse::<u16>().ok())
+                    .filter(|&p| p > 0)
+            })
+        });
+
+        // Remove any stale DevToolsActivePort from a previous crashed run on a persistent profile
+        let _ = std::fs::remove_file(data_dir.join("DevToolsActivePort"));
+
         let mut args = vec![
-            format!("--remote-debugging-port={}", port),
             format!("--user-data-dir={}", data_dir.display()),
             "--no-first-run".to_string(),
             "--no-default-browser-check".to_string(),
@@ -357,6 +377,9 @@ impl BrowserProcess {
             "--disable-sync".to_string(),
             "--window-size=1280,800".to_string(),
         ];
+        if explicit_port.is_none() {
+            args.insert(0, "--remote-debugging-port=0".to_string());
+        }
 
         if headless {
             args.push("--headless=new".to_string());
@@ -406,13 +429,24 @@ impl BrowserProcess {
             .spawn()
             .map_err(|e| DriverError::Launch(format!("Lỗi khi khởi chạy process trình duyệt: {}", e)))?;
 
+        let mut bound_port: u16 = explicit_port.unwrap_or(0);
         let mut browser_ws_url = String::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
         while tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if let Some(ws) = fetch_browser_ws_url(port).await {
-                browser_ws_url = ws;
-                break;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Some(ep) = explicit_port {
+                if let Some(ws) = fetch_browser_ws_url(ep).await {
+                    bound_port = ep;
+                    browser_ws_url = ws;
+                    break;
+                }
+            } else if let Some((p, _active_ws)) = Self::read_devtools_active_port(&data_dir) {
+                // Confirm the DevTools HTTP/WS listener on this profile's kernel-bound port is accepting connections
+                if let Some(ws) = fetch_browser_ws_url(p).await {
+                    bound_port = p;
+                    browser_ws_url = ws;
+                    break;
+                }
             }
             if let Ok(Some(status)) = child.try_wait() {
                 return Err(DriverError::Launch(format!(
@@ -422,7 +456,7 @@ impl BrowserProcess {
             }
         }
 
-        if browser_ws_url.is_empty() {
+        if browser_ws_url.is_empty() || bound_port == 0 {
             let mut proc = child;
             let _ = proc.kill();
             let _ = proc.wait();
@@ -433,7 +467,7 @@ impl BrowserProcess {
 
         Ok(Self {
             child,
-            port,
+            port: bound_port,
             ws_url: browser_ws_url,
             _temp_dir: temp_dir,
             user_data_dir: data_dir,
@@ -446,13 +480,13 @@ impl BrowserProcess {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    /// Waits briefly for Chromium to exit cleanly (flushing profile SQLite/cookies), then force-kills and reaps.
-    pub fn wait_graceful_or_kill(&mut self, max_wait: Duration) {
-        let deadline = std::time::Instant::now() + max_wait;
-        while std::time::Instant::now() < deadline {
+    /// Non-blocking async graceful shutdown so stopping many browsers in parallel never starves Tokio workers.
+    pub async fn wait_graceful_or_kill_async(&mut self, max_wait: Duration) {
+        let deadline = tokio::time::Instant::now() + max_wait;
+        while tokio::time::Instant::now() < deadline {
             match self.child.try_wait() {
                 Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Ok(None) => tokio::time::sleep(Duration::from_millis(50)).await,
                 Err(_) => break,
             }
         }

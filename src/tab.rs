@@ -1,11 +1,18 @@
 // src/tab.rs — Rust 2021: per-tab CDP controller over a flattened CdpSession
+use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use base64::prelude::*;
 use serde_json::{json, Map, Value};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
+use crate::adblock::{
+    build_css_injector_js, build_pre_doc_cosmetic_js, extract_host, AdblockAction, AdblockConfig,
+    CosmeticPlan, COLLECT_CLASSES_IDS_JS,
+};
 use crate::browser::derive_tls_preset;
 use crate::cdp::{CdpSession, SessionEventRx};
 use crate::error::{DriverError, DriverResult};
@@ -34,6 +41,13 @@ pub struct Tab {
     dialog_task: StdMutex<Option<JoinHandle<()>>>,
     auth_task: StdMutex<Option<JoinHandle<()>>>,
     proxy_auth_creds: StdMutex<Option<(String, String)>>,
+    adblock_config: StdMutex<Option<AdblockConfig>>,
+    cosmetic_script_id: Arc<AsyncMutex<Option<String>>>,
+    prepared_cosmetic_host: Arc<StdMutex<Option<String>>>,
+    last_cosmetic_meta: Arc<StdMutex<(bool, HashSet<String>)>>,
+    needs_dom_domain_css: Arc<AtomicBool>,
+    last_doc_url: Arc<StdMutex<String>>,
+    fetch_suspended_for_route: StdMutex<bool>,
 }
 
 impl Drop for Tab {
@@ -85,6 +99,13 @@ impl Tab {
             dialog_task: StdMutex::new(None),
             auth_task: StdMutex::new(None),
             proxy_auth_creds: StdMutex::new(None),
+            adblock_config: StdMutex::new(None),
+            cosmetic_script_id: Arc::new(AsyncMutex::new(None)),
+            prepared_cosmetic_host: Arc::new(StdMutex::new(None)),
+            last_cosmetic_meta: Arc::new(StdMutex::new((false, HashSet::new()))),
+            needs_dom_domain_css: Arc::new(AtomicBool::new(false)),
+            last_doc_url: Arc::new(StdMutex::new(String::new())),
+            fetch_suspended_for_route: StdMutex::new(false),
         })
     }
 
@@ -125,6 +146,9 @@ impl Tab {
         if let Ok(mut g) = self.last_remote_ip.lock() {
             *g = None;
         }
+        // Pre-register per-host cosmetic CSS + scriptlets BEFORE Page.navigate so they execute
+        // ahead of the page's very first inline <script> without blocking Fetch.requestPaused.
+        self.prepare_cosmetic_for_navigation(url).await;
         // Subscribe before navigating so fast load events are never missed
         let mut rx = self.cdp.subscribe();
         let res = self.cdp.call("Page.navigate", json!({ "url": url })).await?;
@@ -137,19 +161,48 @@ impl Tab {
             }
         }
         // Same-document navigation (hash change) fires no load event
-        if res.get("loaderId").is_none() {
+        let Some(loader_id) = res
+            .get("loaderId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
             return Ok(());
-        }
-        self.wait_events(&mut rx, wait_until, t_ms).await
+        };
+        self.wait_events_for_loader(&mut rx, Some(loader_id), wait_until, t_ms)
+            .await
     }
 
     async fn wait_events(&self, rx: &mut SessionEventRx, wait_until: &str, t_ms: u64) -> DriverResult<()> {
+        self.wait_events_for_loader(rx, None, wait_until, t_ms).await
+    }
+
+    async fn wait_events_for_loader(
+        &self,
+        rx: &mut SessionEventRx,
+        expected_loader: Option<&str>,
+        wait_until: &str,
+        t_ms: u64,
+    ) -> DriverResult<()> {
+        // Gate on `Page.frameNavigated` matching `expected_loader` so a stale `Page.loadEventFired`
+        // from the previous document (e.g. `chrome://new-tab-page/` finishing right after launch)
+        // never prematurely resolves `Tab::get()`.
+        let mut committed = expected_loader.is_none();
+        let check_commit = |m: &str, p: &Value, committed: &mut bool| {
+            if !*committed && m == "Page.frameNavigated" {
+                let is_main = p.pointer("/frame/parentId").is_none();
+                let lid = p.pointer("/frame/loaderId").and_then(|v| v.as_str());
+                if lid == expected_loader || (is_main && expected_loader.is_none()) {
+                    *committed = true;
+                }
+            }
+        };
         match wait_until {
             "none" | "commit" => Ok(()),
             "domcontentloaded" => {
                 let _ = CdpSession::wait_until(rx, t_ms, |m, p| {
                     self.record_remote_ip(m, p);
-                    m == "Page.domContentEventFired"
+                    check_commit(m, p, &mut committed);
+                    committed && m == "Page.domContentEventFired"
                 })
                 .await;
                 Ok(())
@@ -158,7 +211,8 @@ impl Tab {
                 let start = Instant::now();
                 let _ = CdpSession::wait_until(rx, t_ms, |m, p| {
                     self.record_remote_ip(m, p);
-                    m == "Page.loadEventFired"
+                    check_commit(m, p, &mut committed);
+                    committed && m == "Page.loadEventFired"
                 })
                 .await;
                 let left = t_ms.saturating_sub(start.elapsed().as_millis() as u64);
@@ -167,7 +221,8 @@ impl Tab {
             _ => {
                 let _ = CdpSession::wait_until(rx, t_ms, |m, p| {
                     self.record_remote_ip(m, p);
-                    m == "Page.loadEventFired"
+                    check_commit(m, p, &mut committed);
+                    committed && m == "Page.loadEventFired"
                 })
                 .await;
                 Ok(())
@@ -1960,6 +2015,9 @@ impl Tab {
                     );
                     child_tab.oopif_ancestors = anc;
                     child_tab.detach_on_drop = true;
+                    if let Some(cfg) = self.adblock_config.lock().ok().and_then(|g| g.clone()) {
+                        let _ = child_tab.set_adblock(Some(cfg.for_tab())).await;
+                    }
                     return Ok(child_tab);
                 }
             }
@@ -1983,6 +2041,13 @@ impl Tab {
             dialog_task: StdMutex::new(None),
             auth_task: StdMutex::new(None),
             proxy_auth_creds: StdMutex::new(None),
+            adblock_config: StdMutex::new(None),
+            cosmetic_script_id: Arc::new(AsyncMutex::new(None)),
+            prepared_cosmetic_host: Arc::new(StdMutex::new(None)),
+            last_cosmetic_meta: Arc::new(StdMutex::new((false, HashSet::new()))),
+            needs_dom_domain_css: Arc::new(AtomicBool::new(false)),
+            last_doc_url: Arc::new(StdMutex::new(String::new())),
+            fetch_suspended_for_route: StdMutex::new(false),
         })
     }
 
@@ -2629,16 +2694,301 @@ impl Tab {
         }))
     }
 
-    pub async fn enable_proxy_auth(&self, username: String, password: String) -> DriverResult<()> {
-        if let Ok(mut g) = self.proxy_auth_creds.lock() {
-            *g = Some((username.clone(), password.clone()));
+    fn extract_header_ci<'a>(headers: &'a Value, name: &str) -> Option<&'a str> {
+        let map = headers.as_object()?;
+        for (k, v) in map {
+            if k.eq_ignore_ascii_case(name) {
+                return v.as_str();
+            }
         }
+        None
+    }
+
+    async fn clear_cosmetic_init_script(&self) {
+        let mut slot = self.cosmetic_script_id.lock().await;
+        if let Some(id) = slot.take() {
+            let _ = self
+                .cdp
+                .call(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    json!({ "identifier": id }),
+                )
+                .await;
+        }
+        if let Ok(mut g) = self.prepared_cosmetic_host.lock() {
+            *g = None;
+        }
+    }
+
+    async fn prepare_cosmetic_for_navigation(&self, url: &str) {
+        let Some(cfg) = self.adblock_config.lock().ok().and_then(|g| g.clone()) else {
+            return;
+        };
+        if !cfg.cosmetic || !(url.starts_with("http://") || url.starts_with("https://")) {
+            return;
+        }
+        if let Ok(mut g) = self.last_doc_url.lock() {
+            *g = url.to_string();
+        }
+        if cfg.is_domain_allowed(url) {
+            self.clear_cosmetic_init_script().await;
+            return;
+        }
+        let plan = cfg.engine.cosmetic_for_url(url);
+        if let Ok(mut m) = self.last_cosmetic_meta.lock() {
+            *m = (plan.generichide, plan.exceptions.clone());
+        }
+        self.needs_dom_domain_css.store(false, Ordering::SeqCst);
+        Self::install_pre_doc_cosmetic(
+            &self.cdp,
+            &self.cosmetic_script_id,
+            &self.prepared_cosmetic_host,
+            &cfg,
+            url,
+            &plan,
+        )
+        .await;
+    }
+
+    async fn apply_cosmetic_to_live_page(&self, cfg: &AdblockConfig) {
+        if !cfg.cosmetic {
+            return;
+        }
+        let Ok(url) = self.current_url().await else {
+            return;
+        };
+        if !(url.starts_with("http://") || url.starts_with("https://")) || cfg.is_domain_allowed(&url) {
+            return;
+        }
+        if let Ok(mut g) = self.last_doc_url.lock() {
+            *g = url.clone();
+        }
+        let plan = cfg.engine.cosmetic_for_url(&url);
+        let mut combined_css = plan.css;
+        if !plan.generichide {
+            if let Ok(res) = self
+                .cdp
+                .call(
+                    "Runtime.evaluate",
+                    json!({ "expression": COLLECT_CLASSES_IDS_JS, "returnByValue": true }),
+                )
+                .await
+            {
+                let classes: Vec<String> = res
+                    .pointer("/result/value/classes")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                let ids: Vec<String> = res
+                    .pointer("/result/value/ids")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                if let Some(gen_css) = cfg.engine.generic_hide_css(&classes, &ids, &plan.exceptions) {
+                    if !combined_css.is_empty() {
+                        combined_css.push('\n');
+                    }
+                    combined_css.push_str(&gen_css);
+                }
+            }
+        }
+        if !combined_css.is_empty() {
+            let js = build_css_injector_js(&combined_css);
+            let _ = self
+                .cdp
+                .call("Runtime.evaluate", json!({ "expression": js, "returnByValue": false }))
+                .await;
+            cfg.record_cosmetic();
+        }
+    }
+
+    /// Spawns a lightweight `Page.domContentEventFired`-only cosmetic listener (never touches `Fetch`).
+    /// Used when Python `tab.route()` owns `Fetch.enable` so cosmetic hiding keeps working seamlessly.
+    fn spawn_cosmetic_only_task(&self, cfg: AdblockConfig) {
         let mut rx = self.cdp.subscribe();
-        self.cdp.call("Fetch.enable", json!({
-            "patterns": [{ "urlPattern": "*" }],
-            "handleAuthRequests": true
-        })).await?;
         let cdp = Arc::clone(&self.cdp);
+        let last_doc_url = Arc::clone(&self.last_doc_url);
+        let last_cosmetic_meta = Arc::clone(&self.last_cosmetic_meta);
+        let needs_dom_domain_css = Arc::clone(&self.needs_dom_domain_css);
+        let handle = self.rt.spawn(async move {
+            loop {
+                let (method, _params) = match rx.recv().await {
+                    Ok(ev) => ev,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                };
+                if method == "Page.domContentEventFired" {
+                    let doc_url = last_doc_url.lock().ok().map(|g| g.clone()).unwrap_or_default();
+                    let (generichide, exceptions) = last_cosmetic_meta
+                        .lock()
+                        .ok()
+                        .map(|g| (g.0, g.1.clone()))
+                        .unwrap_or((false, HashSet::new()));
+                    let need_domain = needs_dom_domain_css.swap(false, Ordering::SeqCst);
+                    if (doc_url.starts_with("http://") || doc_url.starts_with("https://"))
+                        && !cfg.is_domain_allowed(&doc_url)
+                    {
+                        let cdp_c = Arc::clone(&cdp);
+                        let cfg_c = cfg.clone();
+                        tokio::spawn(async move {
+                            Self::inject_dom_cosmetics(
+                                &cdp_c,
+                                &cfg_c,
+                                &doc_url,
+                                generichide,
+                                &exceptions,
+                                need_domain,
+                            )
+                            .await;
+                        });
+                    }
+                }
+            }
+        });
+        if let Ok(mut g) = self.auth_task.lock() {
+            if let Some(old) = g.replace(handle) {
+                old.abort();
+            }
+        }
+    }
+
+    async fn inject_dom_cosmetics(
+        cdp: &Arc<CdpSession>,
+        cfg: &AdblockConfig,
+        doc_url: &str,
+        generichide: bool,
+        exceptions: &HashSet<String>,
+        include_domain_css: bool,
+    ) {
+        let mut combined_css = String::new();
+        if include_domain_css {
+            let plan = cfg.engine.cosmetic_for_url(doc_url);
+            if !plan.css.is_empty() {
+                combined_css.push_str(&plan.css);
+            }
+        }
+        if !generichide {
+            if let Ok(res) = cdp
+                .call(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": COLLECT_CLASSES_IDS_JS,
+                        "returnByValue": true
+                    }),
+                )
+                .await
+            {
+                let classes: Vec<String> = res
+                    .pointer("/result/value/classes")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                let ids: Vec<String> = res
+                    .pointer("/result/value/ids")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                if let Some(gen_css) = cfg.engine.generic_hide_css(&classes, &ids, exceptions) {
+                    if !combined_css.is_empty() {
+                        combined_css.push('\n');
+                    }
+                    combined_css.push_str(&gen_css);
+                }
+            }
+        }
+        if !combined_css.is_empty() {
+            let js = build_css_injector_js(&combined_css);
+            let _ = cdp
+                .call(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": js,
+                        "returnByValue": false
+                    }),
+                )
+                .await;
+            cfg.record_cosmetic();
+        }
+    }
+
+    /// Synchronizes the pure-Rust Tokio `Fetch` + cosmetic loop for proxy auth and/or adblock.
+    /// Automatically yields `Fetch` to Python `tab.route()` when `fetch_suspended_for_route` is set,
+    /// while keeping cosmetic filtering active.
+    async fn sync_fetch_handler(&self) -> DriverResult<()> {
+        let suspended = self
+            .fetch_suspended_for_route
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(false);
+        let creds = self.proxy_auth_creds.lock().ok().and_then(|g| g.clone());
+        let adblock = self.adblock_config.lock().ok().and_then(|g| g.clone());
+
+        if suspended {
+            if let Some(cfg) = adblock.filter(|c| c.cosmetic) {
+                self.spawn_cosmetic_only_task(cfg);
+            } else if let Ok(mut g) = self.auth_task.lock() {
+                if let Some(h) = g.take() {
+                    h.abort();
+                }
+            }
+            return Ok(());
+        }
+
+        if creds.is_none() && adblock.is_none() {
+            if let Ok(mut g) = self.auth_task.lock() {
+                if let Some(h) = g.take() {
+                    h.abort();
+                }
+            }
+            self.clear_cosmetic_init_script().await;
+            let _ = self.cdp.call("Fetch.disable", json!({})).await;
+            return Ok(());
+        }
+
+        // Subscribe BEFORE aborting old task / calling Fetch.enable so zero events are missed
+        // and no two tasks ever race on the same Fetch.requestPaused event.
+        let mut rx = self.cdp.subscribe();
+        if let Ok(mut g) = self.auth_task.lock() {
+            if let Some(old) = g.take() {
+                old.abort();
+            }
+        }
+        let intercept_all = creds.is_some()
+            || adblock.as_ref().map(|c| c.intercept_xhr).unwrap_or(false);
+        let patterns = if intercept_all {
+            json!([{ "urlPattern": "*", "requestStage": "Request" }])
+        } else {
+            // Exclude XHR & Fetch by default to prevent Chromium's DevToolsURLLoaderInterceptor
+            // from stalling streaming POST APIs (e.g. YouTube Shorts reel_item_watch / reel_watch_sequence).
+            json!([
+                { "urlPattern": "*", "resourceType": "Document", "requestStage": "Request" },
+                { "urlPattern": "*", "resourceType": "Script", "requestStage": "Request" },
+                { "urlPattern": "*", "resourceType": "Image", "requestStage": "Request" },
+                { "urlPattern": "*", "resourceType": "Stylesheet", "requestStage": "Request" },
+                { "urlPattern": "*", "resourceType": "Media", "requestStage": "Request" },
+                { "urlPattern": "*", "resourceType": "Font", "requestStage": "Request" },
+                { "urlPattern": "*", "resourceType": "Ping", "requestStage": "Request" },
+                { "urlPattern": "*", "resourceType": "Other", "requestStage": "Request" }
+            ])
+        };
+        self.cdp
+            .call(
+                "Fetch.enable",
+                json!({
+                    "patterns": patterns,
+                    "handleAuthRequests": creds.is_some()
+                }),
+            )
+            .await?;
+
+        let cdp = Arc::clone(&self.cdp);
+        let main_target_id = self.target_id.clone();
+        let last_doc_url = Arc::clone(&self.last_doc_url);
+        let cosmetic_script_id = Arc::clone(&self.cosmetic_script_id);
+        let prepared_cosmetic_host = Arc::clone(&self.prepared_cosmetic_host);
+        let last_cosmetic_meta = Arc::clone(&self.last_cosmetic_meta);
+        let needs_dom_domain_css = Arc::clone(&self.needs_dom_domain_css);
+
         let handle = tokio::spawn(async move {
             loop {
                 let (method, params) = match rx.recv().await {
@@ -2646,41 +2996,481 @@ impl Tab {
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(_) => break,
                 };
-                let Some(rid) = params.get("requestId").and_then(|v| v.as_str()).map(str::to_string) else {
-                    continue;
-                };
-                let cdp = Arc::clone(&cdp);
                 match method.as_str() {
                     "Fetch.requestPaused" => {
-                        tokio::spawn(async move {
-                            let _ = cdp.call("Fetch.continueRequest", json!({ "requestId": rid })).await;
-                        });
+                        let Some(rid) = params
+                            .get("requestId")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                        else {
+                            continue;
+                        };
+                        let cdp_c = Arc::clone(&cdp);
+                        if let Some(ref cfg) = adblock {
+                            let req = params.get("request").unwrap_or(&Value::Null);
+                            let url = req
+                                .get("url")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            let req_method = req
+                                .get("method")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("GET")
+                                .to_string();
+                            let raw_res_type = params
+                                .get("resourceType")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Other");
+                            let req_frame_id = params
+                                .get("frameId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let headers = req.get("headers").unwrap_or(&Value::Null);
+                            let sec_fetch_dest = Self::extract_header_ci(headers, "Sec-Fetch-Dest");
+                            let referer = Self::extract_header_ci(headers, "Referer").unwrap_or("");
+
+                            // In Chromium CDP Fetch.requestPaused, Sec-Fetch-Dest is added after interception;
+                            // child iframes are reliably identified by `frameId != main_target_id`.
+                            let is_subdoc = raw_res_type == "Document"
+                                && ((!req_frame_id.is_empty() && req_frame_id != main_target_id)
+                                    || sec_fetch_dest
+                                        .map(|s| {
+                                            s.eq_ignore_ascii_case("iframe")
+                                                || s.eq_ignore_ascii_case("frame")
+                                        })
+                                        .unwrap_or(false));
+                            let effective_res_type = if is_subdoc {
+                                "SubDocument"
+                            } else {
+                                raw_res_type
+                            };
+                            let is_top_doc = raw_res_type == "Document" && !is_subdoc;
+
+                            if is_top_doc && (url.starts_with("http://") || url.starts_with("https://")) {
+                                if let Ok(mut g) = last_doc_url.lock() {
+                                    *g = url.clone();
+                                }
+                            }
+
+                            let source_url = if is_top_doc {
+                                url.clone()
+                            } else {
+                                let stored = last_doc_url
+                                    .lock()
+                                    .ok()
+                                    .map(|g| g.clone())
+                                    .unwrap_or_default();
+                                if !stored.is_empty() {
+                                    stored
+                                } else if !referer.is_empty() {
+                                    referer.to_string()
+                                } else {
+                                    url.clone()
+                                }
+                            };
+
+                            let action = cfg.check_cdp_request(
+                                &url,
+                                &source_url,
+                                effective_res_type,
+                                &req_method,
+                            );
+
+                            match action {
+                                AdblockAction::Block => {
+                                    tokio::spawn(async move {
+                                        let _ = cdp_c
+                                            .call(
+                                                "Fetch.failRequest",
+                                                json!({
+                                                    "requestId": rid,
+                                                    "errorReason": "BlockedByClient"
+                                                }),
+                                            )
+                                            .await;
+                                    });
+                                }
+                                AdblockAction::Redirect { mime, body_b64 } => {
+                                    tokio::spawn(async move {
+                                        let _ = cdp_c
+                                            .call(
+                                                "Fetch.fulfillRequest",
+                                                json!({
+                                                    "requestId": rid,
+                                                    "responseCode": 200,
+                                                    "responseHeaders": [
+                                                        { "name": "Content-Type", "value": mime },
+                                                        { "name": "Access-Control-Allow-Origin", "value": "*" }
+                                                    ],
+                                                    "body": body_b64
+                                                }),
+                                            )
+                                            .await;
+                                    });
+                                }
+                                AdblockAction::RewriteUrl { new_url } => {
+                                    if is_top_doc {
+                                        if let Ok(mut g) = last_doc_url.lock() {
+                                            *g = new_url.clone();
+                                        }
+                                    }
+                                    let cfg_c = cfg.clone();
+                                    let script_slot = Arc::clone(&cosmetic_script_id);
+                                    let host_slot = Arc::clone(&prepared_cosmetic_host);
+                                    let meta_slot = Arc::clone(&last_cosmetic_meta);
+                                    if is_top_doc && cfg.cosmetic && !cfg.is_domain_allowed(&new_url) {
+                                        let new_host = extract_host(&new_url).unwrap_or("").to_ascii_lowercase();
+                                        let already_armed = host_slot
+                                            .lock()
+                                            .ok()
+                                            .and_then(|g| g.clone())
+                                            .map(|h| h == new_host)
+                                            .unwrap_or(false);
+                                        if !already_armed {
+                                            // Set synchronously BEFORE Fetch.continueRequest so fast DOMContentLoaded never misses domain CSS
+                                            needs_dom_domain_css.store(true, Ordering::SeqCst);
+                                        }
+                                    }
+                                    tokio::spawn(async move {
+                                        let cont_fut = cdp_c.call(
+                                            "Fetch.continueRequest",
+                                            json!({ "requestId": rid, "url": new_url }),
+                                        );
+                                        if is_top_doc && cfg_c.cosmetic && !cfg_c.is_domain_allowed(&new_url) {
+                                            let plan = cfg_c.engine.cosmetic_for_url(&new_url);
+                                            if let Ok(mut m) = meta_slot.lock() {
+                                                *m = (plan.generichide, plan.exceptions.clone());
+                                            }
+                                            let cos_fut = Self::install_pre_doc_cosmetic(
+                                                &cdp_c,
+                                                &script_slot,
+                                                &host_slot,
+                                                &cfg_c,
+                                                &new_url,
+                                                &plan,
+                                            );
+                                            let (_, _) = tokio::join!(cont_fut, cos_fut);
+                                        } else {
+                                            let _ = cont_fut.await;
+                                        }
+                                    });
+                                }
+                                AdblockAction::Allow => {
+                                    if is_top_doc && cfg.cosmetic && !cfg.is_domain_allowed(&url) {
+                                        let plan = cfg.engine.cosmetic_for_url(&url);
+                                        if let Ok(mut m) = last_cosmetic_meta.lock() {
+                                            *m = (plan.generichide, plan.exceptions.clone());
+                                        }
+                                        let cur_host = extract_host(&url).unwrap_or("").to_ascii_lowercase();
+                                        let already_armed = prepared_cosmetic_host
+                                            .lock()
+                                            .ok()
+                                            .and_then(|g| g.clone())
+                                            .map(|h| h == cur_host)
+                                            .unwrap_or(false);
+                                        if !already_armed {
+                                            // Set synchronously BEFORE Fetch.continueRequest so fast DOMContentLoaded never misses domain CSS
+                                            needs_dom_domain_css.store(true, Ordering::SeqCst);
+                                        }
+                                        let cfg_c = cfg.clone();
+                                        let script_slot = Arc::clone(&cosmetic_script_id);
+                                        let host_slot = Arc::clone(&prepared_cosmetic_host);
+                                        tokio::spawn(async move {
+                                            // Always release Fetch.continueRequest concurrently so Page domain
+                                            // commands can never deadlock behind a paused navigation request.
+                                            let cont_fut = cdp_c.call(
+                                                "Fetch.continueRequest",
+                                                json!({ "requestId": rid }),
+                                            );
+                                            let cos_fut = Self::install_pre_doc_cosmetic(
+                                                &cdp_c,
+                                                &script_slot,
+                                                &host_slot,
+                                                &cfg_c,
+                                                &url,
+                                                &plan,
+                                            );
+                                            let (_, _) = tokio::join!(cont_fut, cos_fut);
+                                        });
+                                    } else {
+                                        tokio::spawn(async move {
+                                            let _ = cdp_c
+                                                .call("Fetch.continueRequest", json!({ "requestId": rid }))
+                                                .await;
+                                        });
+                                    }
+                                }
+                            }
+                        } else {
+                            tokio::spawn(async move {
+                                let _ = cdp_c
+                                    .call("Fetch.continueRequest", json!({ "requestId": rid }))
+                                    .await;
+                            });
+                        }
+                    }
+                    "Page.domContentEventFired" => {
+                        if let Some(ref cfg) = adblock {
+                            if cfg.cosmetic {
+                                let doc_url = last_doc_url
+                                    .lock()
+                                    .ok()
+                                    .map(|g| g.clone())
+                                    .unwrap_or_default();
+                                let (generichide, exceptions) = last_cosmetic_meta
+                                    .lock()
+                                    .ok()
+                                    .map(|g| (g.0, g.1.clone()))
+                                    .unwrap_or((false, HashSet::new()));
+                                let need_domain = needs_dom_domain_css.swap(false, Ordering::SeqCst);
+                                if (doc_url.starts_with("http://") || doc_url.starts_with("https://"))
+                                    && !cfg.is_domain_allowed(&doc_url)
+                                {
+                                    let cdp_c = Arc::clone(&cdp);
+                                    let cfg_c = cfg.clone();
+                                    tokio::spawn(async move {
+                                        Self::inject_dom_cosmetics(
+                                            &cdp_c,
+                                            &cfg_c,
+                                            &doc_url,
+                                            generichide,
+                                            &exceptions,
+                                            need_domain,
+                                        )
+                                        .await;
+                                    });
+                                }
+                            }
+                        }
                     }
                     "Fetch.authRequired" => {
-                        let is_proxy = params.pointer("/authChallenge/source").and_then(|v| v.as_str()) == Some("Proxy");
-                        let resp = if is_proxy {
-                            json!({ "response": "ProvideCredentials", "username": username, "password": password })
-                        } else {
-                            json!({ "response": "Default" })
+                        let Some(rid) = params
+                            .get("requestId")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                        else {
+                            continue;
+                        };
+                        let cdp_c = Arc::clone(&cdp);
+                        let is_proxy = params
+                            .pointer("/authChallenge/source")
+                            .and_then(|v| v.as_str())
+                            == Some("Proxy");
+                        let resp = match (&creds, is_proxy) {
+                            (Some((u, p)), true) => {
+                                json!({ "response": "ProvideCredentials", "username": u, "password": p })
+                            }
+                            _ => json!({ "response": "Default" }),
                         };
                         tokio::spawn(async move {
-                            let _ = cdp.call("Fetch.continueWithAuth", json!({
-                                "requestId": rid, "authChallengeResponse": resp
-                            })).await;
+                            let _ = cdp_c
+                                .call(
+                                    "Fetch.continueWithAuth",
+                                    json!({ "requestId": rid, "authChallengeResponse": resp }),
+                                )
+                                .await;
                         });
                     }
                     _ => {}
                 }
             }
         });
-        if let Some(old) = self.auth_task.lock().map_err(|e| DriverError::Connection(e.to_string()))?.replace(handle) {
+
+        if let Some(old) = self
+            .auth_task
+            .lock()
+            .map_err(|e| DriverError::Connection(e.to_string()))?
+            .replace(handle)
+        {
             old.abort();
         }
         Ok(())
     }
 
+    async fn install_pre_doc_cosmetic(
+        cdp: &Arc<CdpSession>,
+        script_slot: &Arc<AsyncMutex<Option<String>>>,
+        host_slot: &Arc<StdMutex<Option<String>>>,
+        cfg: &AdblockConfig,
+        url: &str,
+        plan: &CosmeticPlan,
+    ) {
+        let host = extract_host(url).unwrap_or("").to_ascii_lowercase();
+        let mut guard = script_slot.lock().await;
+        if host_slot.lock().ok().and_then(|g| g.clone()).as_deref() == Some(host.as_str()) {
+            // Already armed for this host (e.g. prepared before Page.navigate); skip redundant RPCs
+            return;
+        }
+        if let Some(old_id) = guard.take() {
+            let _ = cdp
+                .call(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    json!({ "identifier": old_id }),
+                )
+                .await;
+        }
+        if plan.has_pre_dom_payload() {
+            let js = build_pre_doc_cosmetic_js(url, plan);
+            if let Ok(res) = cdp
+                .call("Page.addScriptToEvaluateOnNewDocument", json!({ "source": js }))
+                .await
+            {
+                if let Some(id) = res.get("identifier").and_then(|v| v.as_str()) {
+                    *guard = Some(id.to_string());
+                }
+                cfg.record_cosmetic();
+            }
+        }
+        if let Ok(mut hg) = host_slot.lock() {
+            *hg = Some(host);
+        }
+    }
+
+    pub async fn init_fetch_pipeline(
+        &self,
+        proxy_auth: Option<(String, String)>,
+        adblock: Option<AdblockConfig>,
+    ) -> DriverResult<()> {
+        if let Some(creds) = proxy_auth {
+            if let Ok(mut g) = self.proxy_auth_creds.lock() {
+                *g = Some(creds);
+            }
+        }
+        if let Some(cfg) = adblock {
+            if let Ok(mut g) = self.adblock_config.lock() {
+                *g = Some(cfg);
+            }
+        }
+        if self.proxy_auth_creds.lock().map(|g| g.is_some()).unwrap_or(false)
+            || self.adblock_config.lock().map(|g| g.is_some()).unwrap_or(false)
+        {
+            self.sync_fetch_handler().await?;
+        }
+        Ok(())
+    }
+
+    pub async fn set_adblock(&self, config: Option<AdblockConfig>) -> DriverResult<()> {
+        let live_cfg = config.clone();
+        if let Ok(mut g) = self.adblock_config.lock() {
+            *g = config;
+        }
+        self.clear_cosmetic_init_script().await;
+        self.sync_fetch_handler().await?;
+        if let Some(cfg) = live_cfg {
+            self.apply_cosmetic_to_live_page(&cfg).await;
+        }
+        Ok(())
+    }
+
+    pub fn adblock_enabled(&self) -> bool {
+        self.adblock_config
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn adblock_stats(&self) -> Value {
+        if let Ok(g) = self.adblock_config.lock() {
+            if let Some(ref cfg) = *g {
+                return cfg.stats.snapshot();
+            }
+        }
+        json!({
+            "checked": 0,
+            "blocked": 0,
+            "redirected": 0,
+            "rewritten": 0,
+            "cosmetic_injected": 0,
+        })
+    }
+
+    /// Evaluates a request paused by Python `tab.route()` against this tab's active adblock engine.
+    /// Returns `None` when allowed or adblock is disabled.
+    pub fn check_adblock_for_route(
+        &self,
+        url: &str,
+        referer: &str,
+        resource_type: &str,
+        method: &str,
+        sec_fetch_dest: &str,
+        frame_id: &str,
+    ) -> Option<Value> {
+        let cfg = self.adblock_config.lock().ok()?.clone()?;
+        let is_subdoc = resource_type == "Document"
+            && ((!frame_id.is_empty() && frame_id != self.target_id)
+                || sec_fetch_dest.eq_ignore_ascii_case("iframe")
+                || sec_fetch_dest.eq_ignore_ascii_case("frame"));
+        let eff_type = if is_subdoc { "SubDocument" } else { resource_type };
+        let is_top_doc = resource_type == "Document" && !is_subdoc;
+        if is_top_doc && (url.starts_with("http://") || url.starts_with("https://")) {
+            if let Ok(mut g) = self.last_doc_url.lock() {
+                *g = url.to_string();
+            }
+            if cfg.cosmetic && !cfg.is_domain_allowed(url) {
+                let plan = cfg.engine.cosmetic_for_url(url);
+                if let Ok(mut m) = self.last_cosmetic_meta.lock() {
+                    *m = (plan.generichide, plan.exceptions.clone());
+                }
+                let host = extract_host(url).unwrap_or("").to_ascii_lowercase();
+                let already_armed = self
+                    .prepared_cosmetic_host
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .map(|h| h == host)
+                    .unwrap_or(false);
+                if !already_armed {
+                    self.needs_dom_domain_css.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        let source_url = if is_top_doc {
+            url.to_string()
+        } else {
+            let stored = self
+                .last_doc_url
+                .lock()
+                .ok()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            if !stored.is_empty() {
+                stored
+            } else if !referer.is_empty() {
+                referer.to_string()
+            } else {
+                url.to_string()
+            }
+        };
+        match cfg.check_cdp_request(url, &source_url, eff_type, method) {
+            AdblockAction::Allow => None,
+            AdblockAction::Block => Some(json!({ "action": "block" })),
+            AdblockAction::Redirect { mime, body_b64 } => Some(json!({
+                "action": "redirect",
+                "mime": mime,
+                "body_b64": body_b64,
+            })),
+            AdblockAction::RewriteUrl { new_url } => Some(json!({
+                "action": "rewrite",
+                "url": new_url,
+            })),
+        }
+    }
+
     pub fn abort_auth_task(&self) {
-        if let Ok(mut g) = self.auth_task.lock() {
+        if let Ok(mut s) = self.fetch_suspended_for_route.lock() {
+            *s = true;
+        }
+        let adblock_cosmetic = self
+            .adblock_config
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|c| c.cosmetic);
+        if let Some(cfg) = adblock_cosmetic {
+            // Keep cosmetic DOM hiding active while Python tab.route() owns Fetch.enable
+            self.spawn_cosmetic_only_task(cfg);
+        } else if let Ok(mut g) = self.auth_task.lock() {
             if let Some(h) = g.take() {
                 h.abort();
             }
@@ -2688,11 +3478,10 @@ impl Tab {
     }
 
     pub async fn restore_proxy_auth(&self) -> DriverResult<()> {
-        let creds = self.proxy_auth_creds.lock().ok().and_then(|g| g.clone());
-        if let Some((u, p)) = creds {
-            self.enable_proxy_auth(u, p).await?;
+        if let Ok(mut s) = self.fetch_suspended_for_route.lock() {
+            *s = false;
         }
-        Ok(())
+        self.sync_fetch_handler().await
     }
 
     pub async fn add_init_script(&self, source: &str) -> DriverResult<String> {
