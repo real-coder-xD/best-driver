@@ -527,8 +527,11 @@ def test_pool_adversarial_adblock_variants_popup_sweep_generator_error_and_concu
         # 2. mode="browser" sweeps stray popup tabs opened by a job, leaving only the anchor tab
         async def open_popup_and_finish(tab: best_driver.Tab) -> str:
             await tab.get(f"{pool_server}/item?id=5", wait_until="load")
-            await tab.evaluate(f"Boolean(window.open('{pool_server}/item?id=6', '_blank'))")
-            await tab.sleep(0.15)
+            await tab.evaluate(
+                f"(() => {{ const a = document.createElement('a'); a.id = 'pop-link'; a.href = '{pool_server}/item?id=6'; a.target = '_blank'; a.textContent = 'Open'; document.body.appendChild(a); }})()"
+            )
+            await tab.click("#pop-link")
+            await tab.sleep(0.2)
             return await tab.title()
 
         async with best_driver.BrowserPool(concurrency=1, mode="browser", headless=True) as pool:

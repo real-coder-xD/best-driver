@@ -130,45 +130,108 @@ pub async fn resolve_cdp_ws_url(endpoint: &str) -> DriverResult<(String, u16)> {
     Ok((ws_url, port))
 }
 
-/// Builds `Emulation.setUserAgentOverride` params when Chrome reports `HeadlessChrome/`, aligning UA + Sec-CH-UA.
-pub fn build_headless_ua_override(raw_ua: &str) -> Option<Value> {
-    if !raw_ua.contains("HeadlessChrome/") {
+/// Computes authentic Chromium GREASE brand, version, and 3-brand permutation order
+/// matching `components/embedder_support/user_agent_utils.cc` (`GenerateBrandVersionList`).
+fn chromium_grease_and_order(major: u32) -> (String, &'static str, [usize; 3]) {
+    const GREASY_CHARS: [char; 11] = [' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_'];
+    const GREASED_VERSIONS: [&str; 3] = ["8", "99", "24"];
+    const ORDERS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let idx = major as usize;
+    let brand = format!(
+        "Not{}A{}Brand",
+        GREASY_CHARS[idx % GREASY_CHARS.len()],
+        GREASY_CHARS[(idx + 1) % GREASY_CHARS.len()]
+    );
+    let ver = GREASED_VERSIONS[idx % GREASED_VERSIONS.len()];
+    let order = ORDERS[idx % ORDERS.len()];
+    (brand, ver, order)
+}
+
+/// Extracts the exact Chromium build version (e.g. `"159.0.8154.108"`) from `Browser.getVersion().product`
+/// such as `"Chrome/159.0.8154.108"` or `"HeadlessChrome/159.0.8154.108"`.
+fn extract_product_version(product: &str) -> Option<String> {
+    let (_, ver) = product.rsplit_once('/')?;
+    let v = ver.split_whitespace().next()?.trim();
+    if v.split('.').count() >= 2 && v.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        Some(v.to_string())
+    } else {
+        None
+    }
+}
+
+/// Builds `Emulation.setUserAgentOverride` params when Chrome reports `HeadlessChrome/`
+/// (or when we injected a clean `--user-agent=` CLI flag for headless ServiceWorkers, which
+/// clears Chrome's default high-entropy UA-CH metadata unless restored via CDP).
+pub fn build_headless_ua_override(
+    raw_ua: &str,
+    product: Option<&str>,
+    force_metadata: bool,
+) -> Option<Value> {
+    if !force_metadata && !raw_ua.contains("HeadlessChrome/") {
         return None;
     }
     let clean_ua = raw_ua.replace("HeadlessChrome/", "Chrome/");
-    let full_ver = clean_ua
+    let ua_ver = clean_ua
         .split("Chrome/")
         .nth(1)
         .and_then(|s| s.split_whitespace().next())
         .unwrap_or("130.0.0.0")
         .to_string();
-    let major = full_ver.split('.').next().unwrap_or("130").to_string();
-    let grease = if major.parse::<u32>().map(|v| v % 2 == 0).unwrap_or(false) {
-        "24"
+    let full_ver = product
+        .and_then(extract_product_version)
+        .unwrap_or_else(|| ua_ver.clone());
+    let major_str = full_ver.split('.').next().unwrap_or("130").to_string();
+    let major_num = major_str.parse::<u32>().unwrap_or(130);
+
+    let (grease_brand, grease_ver, order) = chromium_grease_and_order(major_num);
+    let grease_full = format!("{grease_ver}.0.0.0");
+    let primary_brand = if clean_ua.contains("Edg/") {
+        "Microsoft Edge"
     } else {
-        "99"
+        "Google Chrome"
     };
-    let grease_full = format!("{grease}.0.0.0");
+
+    // Slot 0 = GREASE, Slot 1 = Chromium, Slot 2 = primary brand; placed at `order[slot]`
+    let base_brands = [
+        (grease_brand.as_str(), grease_ver, grease_full.as_str()),
+        ("Chromium", major_str.as_str(), full_ver.as_str()),
+        (primary_brand, major_str.as_str(), full_ver.as_str()),
+    ];
+    let mut ordered_brands = [("", "", ""); 3];
+    for (slot, &pos) in order.iter().enumerate() {
+        ordered_brands[pos] = base_brands[slot];
+    }
+
+    let brands_json: Vec<Value> = ordered_brands
+        .iter()
+        .map(|(b, v, _)| json!({ "brand": b, "version": v }))
+        .collect();
+    let full_list_json: Vec<Value> = ordered_brands
+        .iter()
+        .map(|(b, _, fv)| json!({ "brand": b, "version": fv }))
+        .collect();
+
     let (platform, platform_ver, arch) = if clean_ua.contains("Windows") {
         ("Windows", "10.0.0", "x86")
     } else if clean_ua.contains("Mac OS X") {
-        ("macOS", "14.0.0", "arm")
+        let mac_arch = if cfg!(target_arch = "aarch64") { "arm" } else { "x86" };
+        ("macOS", "14.0.0", mac_arch)
     } else {
-        ("Linux", "6.5.0", "x86")
+        let linux_arch = if cfg!(target_arch = "aarch64") { "arm" } else { "x86" };
+        ("Linux", "6.5.0", linux_arch)
     };
     Some(json!({
         "userAgent": clean_ua,
         "userAgentMetadata": {
-            "brands": [
-                { "brand": "Google Chrome", "version": major },
-                { "brand": "Chromium", "version": major },
-                { "brand": "Not)A;Brand", "version": grease }
-            ],
-            "fullVersionList": [
-                { "brand": "Google Chrome", "version": full_ver },
-                { "brand": "Chromium", "version": full_ver },
-                { "brand": "Not)A;Brand", "version": grease_full }
-            ],
+            "brands": brands_json,
+            "fullVersionList": full_list_json,
             "fullVersion": full_ver,
             "platform": platform,
             "platformVersion": platform_ver,
@@ -255,6 +318,95 @@ pub struct BrowserProcess {
     _temp_dir: Option<TempDir>,
     pub user_data_dir: PathBuf,
     detached: Arc<AtomicBool>,
+    /// True when we injected `--user-agent=` at launch for headless ServiceWorker parity.
+    pub auto_ua_applied: bool,
+}
+
+/// Detects the installed Chromium major version (cached per binary path) and builds an authentic
+/// reduced User-Agent string (`Chrome/<major>.0.0.0`) so headless ServiceWorkers never leak `HeadlessChrome/`.
+fn detect_headless_clean_ua(binary: &std::path::Path) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex as StdMutex, OnceLock};
+
+    static CACHE: OnceLock<StdMutex<HashMap<PathBuf, Option<String>>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock() {
+        if let Some(cached) = guard.get(binary) {
+            return cached.clone();
+        }
+    }
+
+    let major: Option<u32> = {
+        #[cfg(target_os = "windows")]
+        {
+            // Fast path on Windows (~0.1 ms, zero subprocess): Chrome/Edge/Brave place a `<major>.0.x.y`
+            // directory directly alongside the executable.
+            binary.parent().and_then(|dir| {
+                std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()).filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    let mut parts = name.split('.');
+                    let maj = parts.next()?.parse::<u32>().ok()?;
+                    let _min = parts.next()?.parse::<u32>().ok()?;
+                    let _bld = parts.next()?.parse::<u32>().ok()?;
+                    if maj >= 80 && e.file_type().ok()?.is_dir() {
+                        Some(maj)
+                    } else {
+                        None
+                    }
+                }).max()
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Command::new(binary)
+                .arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .and_then(|out| {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    text.split_whitespace().find_map(|tok| {
+                        let mut parts = tok.split('.');
+                        let maj = parts.next()?.parse::<u32>().ok()?;
+                        let _min = parts.next()?.parse::<u32>().ok()?;
+                        if maj >= 80 { Some(maj) } else { None }
+                    })
+                })
+        }
+    };
+
+    let ua = major.map(|maj| {
+        let os_token = if cfg!(target_os = "windows") {
+            "Windows NT 10.0; Win64; x64"
+        } else if cfg!(target_os = "macos") {
+            "Macintosh; Intel Mac OS X 10_15_7"
+        } else if cfg!(target_arch = "aarch64") {
+            "X11; Linux aarch64"
+        } else {
+            "X11; Linux x86_64"
+        };
+        let is_edge = binary
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_ascii_lowercase().contains("edge"))
+            .unwrap_or(false);
+        if is_edge {
+            format!(
+                "Mozilla/5.0 ({os_token}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{maj}.0.0.0 Safari/537.36 Edg/{maj}.0.0.0"
+            )
+        } else {
+            format!(
+                "Mozilla/5.0 ({os_token}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{maj}.0.0.0 Safari/537.36"
+            )
+        }
+    });
+
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(binary.to_path_buf(), ua.clone());
+    }
+    ua
 }
 
 impl BrowserProcess {
@@ -366,10 +518,8 @@ impl BrowserProcess {
             "--disable-blink-features=AutomationControlled".to_string(),
             "--disable-features=IsolateOrigins,site-per-process,TLSTrustAnchorIDs".to_string(),
             "--disable-quic".to_string(),
-            "--disable-ipc-flooding-protection".to_string(),
             "--password-store=basic".to_string(),
             "--use-mock-keychain".to_string(),
-            "--disable-popup-blocking".to_string(),
             "--disable-prompt-on-repost".to_string(),
             "--disable-background-networking".to_string(),
             "--disable-component-update".to_string(),
@@ -381,8 +531,39 @@ impl BrowserProcess {
             args.insert(0, "--remote-debugging-port=0".to_string());
         }
 
+        let mut auto_ua_applied = false;
         if headless {
             args.push("--headless=new".to_string());
+            let has_screen_info = extra_args
+                .as_ref()
+                .map(|list| list.iter().any(|a| a.starts_with("--screen-info=")))
+                .unwrap_or(false);
+            if !has_screen_info {
+                // Ensure headless virtual display is always larger than the window (default 1280x800)
+                // with a realistic 40px taskbar inset (`availHeight = height - 40`).
+                let (mut sw, mut sh) = (1920u32, 1080u32);
+                if let Some(list) = extra_args.as_ref() {
+                    if let Some((w, h)) = list.iter().rev().find_map(|a| {
+                        let raw = a.strip_prefix("--window-size=")?;
+                        let (ws, hs) = raw.split_once(',')?;
+                        Some((ws.trim().parse::<u32>().ok()?, hs.trim().parse::<u32>().ok()?))
+                    }) {
+                        sw = sw.max(w);
+                        sh = sh.max(h.saturating_add(40));
+                    }
+                }
+                args.push(format!("--screen-info={{{}x{} workAreaBottom=40}}", sw, sh));
+            }
+            let has_custom_ua = extra_args
+                .as_ref()
+                .map(|list| list.iter().any(|a| a.starts_with("--user-agent=")))
+                .unwrap_or(false);
+            if !has_custom_ua {
+                if let Some(clean_ua) = detect_headless_clean_ua(&binary) {
+                    args.push(format!("--user-agent={}", clean_ua));
+                    auto_ua_applied = true;
+                }
+            }
         }
 
         // Auto-add `--no-sandbox` / `--disable-dev-shm-usage` on Linux containers, root, CI,
@@ -472,6 +653,7 @@ impl BrowserProcess {
             _temp_dir: temp_dir,
             user_data_dir: data_dir,
             detached,
+            auto_ua_applied,
         })
     }
 
@@ -519,20 +701,39 @@ mod tests {
 
     #[test]
     fn headless_ua_override_strips_headless_and_sets_metadata() {
-        let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36";
-        let ov = build_headless_ua_override(ua).expect("should override headless UA");
+        let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36";
+        let ov = build_headless_ua_override(ua, Some("Chrome/159.0.8154.108"), false)
+            .expect("should override headless UA");
         assert_eq!(
             ov["userAgent"].as_str().unwrap(),
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
         );
         assert_eq!(ov["userAgentMetadata"]["platform"].as_str().unwrap(), "Windows");
-        assert_eq!(ov["userAgentMetadata"]["fullVersion"].as_str().unwrap(), "157.0.0.0");
+        assert_eq!(
+            ov["userAgentMetadata"]["fullVersion"].as_str().unwrap(),
+            "159.0.8154.108"
+        );
+        // Matches Chromium's exact GREASE brand and permutation for major 159
+        let brands = ov["userAgentMetadata"]["brands"].as_array().unwrap();
+        assert_eq!(brands[0]["brand"].as_str().unwrap(), "Google Chrome");
+        assert_eq!(brands[1]["brand"].as_str().unwrap(), "Not/A)Brand");
+        assert_eq!(brands[1]["version"].as_str().unwrap(), "8");
+        assert_eq!(brands[2]["brand"].as_str().unwrap(), "Chromium");
+        let full_list = ov["userAgentMetadata"]["fullVersionList"].as_array().unwrap();
+        assert_eq!(full_list[0]["version"].as_str().unwrap(), "159.0.8154.108");
+        assert_eq!(full_list[1]["version"].as_str().unwrap(), "8.0.0.0");
+
+        // When auto `--user-agent=` stripped HeadlessChrome at launch, force_metadata=true still restores UA-CH
+        let clean_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+        let forced = build_headless_ua_override(clean_ua, Some("Chrome/159.0.8154.108"), true)
+            .expect("should restore UA-CH metadata when forced");
+        assert_eq!(forced["userAgentMetadata"]["fullVersion"].as_str().unwrap(), "159.0.8154.108");
     }
 
     #[test]
     fn headful_ua_is_not_overridden() {
-        let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
-        assert!(build_headless_ua_override(ua).is_none());
+        let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+        assert!(build_headless_ua_override(ua, Some("Chrome/159.0.8154.108"), false).is_none());
     }
 
     #[test]

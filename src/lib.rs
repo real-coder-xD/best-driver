@@ -518,11 +518,13 @@ impl BrowserCore {
         // Single browser-level CDP WebSocket shared by all tabs, popups, and OOPIF iframes
         let conn = CdpConnection::connect(&ws_url).await?;
 
+        let force_ua_metadata = proc.as_ref().map(|p| p.auto_ua_applied).unwrap_or(false);
         let headless_ua = match conn.call("Browser.getVersion", json!({})).await {
-            Ok(ver) => ver
-                .get("userAgent")
-                .and_then(|v| v.as_str())
-                .and_then(build_headless_ua_override),
+            Ok(ver) => {
+                let ua = ver.get("userAgent").and_then(|v| v.as_str());
+                let product = ver.get("product").and_then(|v| v.as_str());
+                ua.and_then(|u| build_headless_ua_override(u, product, force_ua_metadata))
+            }
             Err(_) => None,
         };
 
@@ -665,11 +667,22 @@ impl BrowserCore {
                         tokio::spawn(async move {
                             if (ttype == "page" || ttype == "iframe") && !tid.is_empty() {
                                 arm_target_once(&conn_c, &armed_c, &tid, &sid, ua_c.as_ref(), stealth, waiting).await;
-                            } else if waiting {
-                                // Unconditionally resume non-page/iframe paused targets (workers, etc.)
-                                let _ = conn_c
-                                    .call_raw(Some(&sid), "Runtime.runIfWaitingForDebugger", json!({}))
-                                    .await;
+                            } else {
+                                // Strip `HeadlessChrome/` inside service_worker / shared_worker / dedicated worker targets
+                                // before resuming their execution so `ServiceWorkerGlobalScope.navigator.userAgent` matches pages.
+                                if matches!(ttype.as_str(), "service_worker" | "shared_worker" | "worker") {
+                                    if let Some(ref ua_params) = ua_c {
+                                        let _ = tokio::join!(
+                                            conn_c.call_raw(Some(&sid), "Emulation.setUserAgentOverride", ua_params.clone()),
+                                            conn_c.call_raw(Some(&sid), "Network.setUserAgentOverride", ua_params.clone()),
+                                        );
+                                    }
+                                }
+                                if waiting {
+                                    let _ = conn_c
+                                        .call_raw(Some(&sid), "Runtime.runIfWaitingForDebugger", json!({}))
+                                        .await;
+                                }
                             }
                             // Notify popup waiters ONLY after stealth arming + debugger resume finish.
                             // Wait briefly for in-flight `Target.createTarget` so `new_tab()` is never misclassified as a popup.
@@ -1663,8 +1676,14 @@ impl PyTab {
     }
 
     // reading
-    fn evaluate<'py>(&self, py: Python<'py>, expression: String) -> PyResult<Bound<'py, PyAny>> {
-        fut!(py, self.inner, |t| t.evaluate(&expression).await.map(PyJson))
+    #[pyo3(signature = (expression, isolated=false))]
+    fn evaluate<'py>(
+        &self,
+        py: Python<'py>,
+        expression: String,
+        isolated: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        fut!(py, self.inner, |t| t.evaluate_in_world(&expression, isolated).await.map(PyJson))
     }
 
     fn content<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {

@@ -330,16 +330,38 @@ impl Tab {
 
     // ───────────────────────────── JS / Reading ─────────────────────────────
 
-    /// Evaluates JS in the top document or, for an in-process iframe handle, inside that frame's isolated world.
-    async fn eval_raw(&self, expression: &str, return_by_value: bool) -> DriverResult<Value> {
+    /// Resolves the active frame ID for isolated-world execution (iframe handle or top-level page).
+    async fn resolve_isolated_frame_id(&self) -> DriverResult<String> {
+        if let Some(fid) = self.frame_id() {
+            return Ok(fid.to_string());
+        }
+        // In Chromium CDP, a page target's main frameId equals its targetId; verify via getFrameTree only if needed.
+        if !self.target_id.is_empty() {
+            return Ok(self.target_id.clone());
+        }
+        let tree = self.cdp.call("Page.getFrameTree", json!({})).await?;
+        tree.pointer("/frameTree/frame/id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| DriverError::NotFound("Không lấy được main frameId cho isolated world".into()))
+    }
+
+    /// Evaluates JS in the top document or inside an isolated world (always isolated for in-process iframe handles).
+    async fn eval_raw_in_world(
+        &self,
+        expression: &str,
+        return_by_value: bool,
+        isolated: bool,
+    ) -> DriverResult<Value> {
         let mut params = Map::new();
         params.insert("expression".into(), json!(expression));
         params.insert("returnByValue".into(), json!(return_by_value));
         params.insert("awaitPromise".into(), json!(true));
         params.insert("userGesture".into(), json!(true));
 
-        if let Some(fid) = self.frame_id() {
-            let world = self
+        if isolated || self.frame_id().is_some() {
+            let fid = self.resolve_isolated_frame_id().await?;
+            let world = match self
                 .cdp
                 .call(
                     "Page.createIsolatedWorld",
@@ -349,11 +371,33 @@ impl Tab {
                         "grantUniveralAccess": true
                     }),
                 )
-                .await?;
+                .await
+            {
+                Ok(w) => w,
+                Err(_) if self.frame_id().is_none() => {
+                    // Fallback: fetch live main frameId if targetId differed from main frameId
+                    let tree = self.cdp.call("Page.getFrameTree", json!({})).await?;
+                    let live_fid = tree
+                        .pointer("/frameTree/frame/id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| DriverError::NotFound("Không lấy được main frameId".into()))?;
+                    self.cdp
+                        .call(
+                            "Page.createIsolatedWorld",
+                            json!({
+                                "frameId": live_fid,
+                                "worldName": "",
+                                "grantUniveralAccess": true
+                            }),
+                        )
+                        .await?
+                }
+                Err(e) => return Err(e),
+            };
             let ctx_id = world
                 .get("executionContextId")
                 .and_then(|v| v.as_i64())
-                .ok_or_else(|| DriverError::NotFound(format!("Không tạo được executionContext cho iframe '{}'", fid)))?;
+                .ok_or_else(|| DriverError::NotFound(format!("Không tạo được executionContext cho frame '{}'", fid)))?;
             params.insert("contextId".into(), json!(ctx_id));
         }
 
@@ -369,8 +413,16 @@ impl Tab {
         Ok(res)
     }
 
+    async fn eval_raw(&self, expression: &str, return_by_value: bool) -> DriverResult<Value> {
+        self.eval_raw_in_world(expression, return_by_value, false).await
+    }
+
     pub async fn evaluate(&self, expression: &str) -> DriverResult<Value> {
-        let res = self.eval_raw(expression, true).await?;
+        self.evaluate_in_world(expression, false).await
+    }
+
+    pub async fn evaluate_in_world(&self, expression: &str, isolated: bool) -> DriverResult<Value> {
+        let res = self.eval_raw_in_world(expression, true, isolated).await?;
         Ok(res.pointer("/result/value").cloned().unwrap_or(Value::Null))
     }
 

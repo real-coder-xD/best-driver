@@ -57,10 +57,14 @@ class _ConcurrencyHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class _ConcurrencyServer(http.server.ThreadingHTTPServer):
+    request_queue_size = 64
+    daemon_threads = True
+
+
 @pytest.fixture(scope="module")
 def conc_server() -> Iterator[str]:
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ConcurrencyHandler)
-    srv.daemon_threads = True
+    srv = _ConcurrencyServer(("127.0.0.1", 0), _ConcurrencyHandler)
     port = srv.server_address[1]
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()

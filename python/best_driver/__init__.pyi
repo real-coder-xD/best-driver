@@ -556,8 +556,12 @@ class Tab:
         ...
 
     # Reading & evaluation
-    async def evaluate(self, expression: str) -> Any:
-        """Evaluate a JS expression (awaits Promises) and return its JSON-deserialized value."""
+    async def evaluate(self, expression: str, isolated: bool = False) -> Any:
+        """Evaluate a JS expression (awaits Promises) and return its JSON-deserialized value.
+
+        When `isolated=True`, executes inside a stealth CDP isolated world (`Page.createIsolatedWorld`)
+        sharing the live DOM while completely isolated from page-level monkey-patch traps (e.g. `mainWorldExecution`).
+        """
         ...
 
     async def content(self) -> str:

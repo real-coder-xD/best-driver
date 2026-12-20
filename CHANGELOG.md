@@ -2,6 +2,18 @@
 
 All notable changes to `best-driver` are documented in this file.
 
+## [0.5.2] - 2026-12-21
+
+### Added
+- **Isolated World JS Evaluation (`tab.evaluate(expression, isolated=True)`)**: Executes JavaScript inside a stealth CDP isolated world (`Page.createIsolatedWorld`, zero `Runtime.enable`) sharing the live DOM while completely insulated from page-level monkey-patch traps (e.g. Rebrowser `mainWorldExecution`).
+
+### Fixed
+- **Headless Stealth & Fingerprint Parity (`src/browser.rs`, `src/lib.rs`, `src/evasion.js`)**:
+  - Added native `--screen-info={1920x1080 workAreaBottom=40}` in `--headless=new` (auto-scaled to `--window-size` when larger) so `screen.width/height/availHeight` and `outerWidth/outerHeight` match a real desktop display instead of `800×600` (`outer < inner`).
+  - Auto-injected clean OS-matched `--user-agent=` at launch for headless mode + restored full high-entropy `Emulation.setUserAgentOverride` (`uaFullVersion` / `fullVersionList` from real `Browser.getVersion().product`, authentic Chromium GREASE brand & permutation order) and applied worker UA overrides on `service_worker`/`shared_worker`/`worker` targets — eliminating `HeadlessChrome` inside `ServiceWorkerGlobalScope` (`0% headless`, `0% stealth` on CreepJS).
+  - Removed unconditional JS prototype wrappers in `evasion.js` (`Permissions.prototype.query`, `getVoices`, `enumerateDevices`, `getBattery`, `outerWidth/Height`, and fake `window.chrome.runtime`) and gated WebGL spoofing on an actual software-GPU probe (`SwiftShader`/`llvmpipe`) — achieving 11/11 native cross-realm `Function.prototype.toString`.
+  - Removed legacy `--disable-ipc-flooding-protection` and `--disable-popup-blocking` flags (16/16 green on Rebrowser Bot Detector).
+
 ## [0.5.1] - 2026-12-16
 
 ### Fixed

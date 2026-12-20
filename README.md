@@ -1130,7 +1130,7 @@ Safely removes stale `best_driver_profile_*` temporary directories (and optional
 #### Reading, Evaluation, and Smart Element Queries
 | Method | Signature | Description |
 | :--- | :--- | :--- |
-| `evaluate()` | `async (expression: str) -> Any` | Evaluates JS (awaits Promises) and returns JSON-deserialized result. |
+| `evaluate()` | `async (expression: str, isolated: bool = False) -> Any` | Evaluates JS (awaits Promises) and returns JSON-deserialized result (`isolated=True` runs in a stealth CDP isolated world immune to main-world monkey-patch traps). |
 | `content()` / `title()` / `url()` / `current_url()` | `async () -> str` | Outer HTML, document title, or current `window.location.href`. |
 | `ele()` / `eles()` | `async (query: str, timeout_ms: int = 10000) -> Optional[Element]` / `list[Element]` | Resolves one or all matching elements as native `Element` handles. |
 | `exists()` / `count()` | `async (selector: str) -> bool` / `int` | Checks presence or counts all matches across DOM and Shadow Roots. |
