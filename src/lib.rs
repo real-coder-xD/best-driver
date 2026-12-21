@@ -426,6 +426,7 @@ impl BrowserCore {
         start_url: Option<String>,
         stealth: StealthMode,
         adblock: Option<AdblockConfig>,
+        hide_window: bool,
     ) -> DriverResult<Self> {
         let mut args = extra_args.unwrap_or_default();
         let raw_proxy = proxy.clone();
@@ -452,6 +453,7 @@ impl BrowserCore {
             Some(args),
             Arc::clone(&detached),
             start_url,
+            hide_window,
         )
         .await?;
         let port = proc.port;
@@ -3428,7 +3430,7 @@ fn parse_adblock_arg(arg: Option<&Bound<'_, PyAny>>) -> PyResult<Option<AdblockC
 /// Launch a browser over a single flattened browser-level CDP WebSocket.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (headless=false, user_data_dir=None, browser_path=None, extra_args=None, proxy=None, keep_open=false, start_url=None, stealth="standard".to_string(), adblock=None))]
+#[pyo3(signature = (headless=false, user_data_dir=None, browser_path=None, extra_args=None, proxy=None, keep_open=false, start_url=None, stealth="standard".to_string(), adblock=None, hide_window=false))]
 fn start<'py>(
     py: Python<'py>,
     headless: bool,
@@ -3440,6 +3442,7 @@ fn start<'py>(
     start_url: Option<String>,
     stealth: String,
     adblock: Option<&Bound<'py, PyAny>>,
+    hide_window: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let data_dir = py_to_opt_path(user_data_dir)?;
     let bin_path = py_to_opt_path(browser_path)?;
@@ -3456,6 +3459,7 @@ fn start<'py>(
             start_url,
             stealth_mode,
             adblock_cfg,
+            hide_window,
         )
         .await
         .map_err(rt)?;

@@ -167,3 +167,71 @@ def test_stealth_evaluate_isolated_world_bypasses_main_world_traps(server_url: s
             assert await tab.evaluate("window.__trapTriggered") == 1
 
     asyncio.run(_run())
+
+
+def test_stealth_hide_window_win32_headful_visible_and_screenshots(server_url: str) -> None:
+    import sys
+
+    if sys.platform != "win32":
+        pytest.skip("hide_window Win32 cloak is Windows-only")
+
+    async def _run() -> None:
+        async with await best_driver.start(
+            headless=False,
+            hide_window=True,
+            stealth="standard",
+        ) as browser:
+            tab = await browser.get(server_url + "/", wait_until="load")
+            res = await tab.evaluate("""(async () => {
+                const rafFrames = await new Promise(resolve => {
+                    let n = 0;
+                    const t0 = performance.now();
+                    function step() {
+                        n++;
+                        if (performance.now() - t0 >= 250) resolve(n);
+                        else requestAnimationFrame(step);
+                    }
+                    requestAnimationFrame(step);
+                });
+                return {
+                    vis: document.visibilityState,
+                    hidden: document.hidden,
+                    rafFrames,
+                    screenX: window.screenX,
+                    screenY: window.screenY,
+                    outer: [window.outerWidth, window.outerHeight],
+                    inner: [window.innerWidth, window.innerHeight],
+                    ua: navigator.userAgent,
+                    webdriver: navigator.webdriver,
+                };
+            })()""")
+            png = await tab.screenshot()
+            assert res["vis"] == "visible"
+            assert res["hidden"] is False
+            assert res["rafFrames"] >= 5, res
+            assert res["screenX"] > -1000 and res["screenY"] > -1000, res
+            assert res["outer"][0] >= res["inner"][0] and res["outer"][1] >= res["inner"][1], res
+            assert "HeadlessChrome" not in res["ua"]
+            assert res["webdriver"] is False
+            assert png[:8] == b"\x89PNG\r\n\x1a\n" and len(png) > 2000
+
+        # Also verify explicit --window-position is preserved (not snapped to 10,10)
+        async with await best_driver.start(
+            headless=False,
+            hide_window=True,
+            extra_args=["--window-position=180,140"],
+        ) as positioned:
+            ptab = await positioned.get(server_url + "/", wait_until="load")
+            pos = await ptab.evaluate("[window.screenX, window.screenY]")
+            assert pos == [180, 140], pos
+
+        # Also verify BrowserPool(hide_window=True) auto-defaults headless=False and works cleanly
+        async def _check_title(tab: best_driver.Tab, path: str) -> str:
+            await tab.get(server_url + path, wait_until="load")
+            assert await tab.evaluate("document.visibilityState") == "visible"
+            return await tab.title()
+
+        titles = await best_driver.run_parallel(["/", "/"], _check_title, concurrency=2, hide_window=True)
+        assert len(titles) == 2 and all(titles)
+
+    asyncio.run(_run())

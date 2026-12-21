@@ -1,36 +1,36 @@
-# Hướng dẫn sử dụng Native Rust Adblock & Đa luồng (`BrowserPool` / `run_parallel`)
+# Native Rust Adblock & Concurrency Guide (`BrowserPool` / `run_parallel`)
 
-Tài liệu hướng dẫn thực chiến cho 2 tính năng lõi trên `best-driver`:
-1. **Chặn quảng cáo thuần Rust (`AdblockEngine`)** — chạy ngoài GIL trong Tokio CDP, không MITM (giữ nguyên 100% TLS/JA4), không cần `--load-extension`.
-2. **Chạy song song hiệu năng cao (`BrowserPool` & `run_parallel`)** — quản lý đa luồng bằng `BrowserContext` nhẹ RAM hoặc nhiều `Browser` độc lập, tự chia sẻ engine adblock, xoay proxy, retry/timeout, và tự phục hồi khi Chrome crash.
-
----
-
-## Mục lục
-
-- [1. Chặn quảng cáo Native Rust (`AdblockEngine`)](#1-chặn-quảng-cáo-native-rust-adblockengine)
-  - [1.1 Bật nhanh 1 dòng (`adblock=True`)](#11-bật-nhanh-1-dòng-adblocktrue)
-  - [1.2 Nạp bộ lọc lớn (EasyList / EasyPrivacy / uBlock) & Snapshot `.dat`](#12-nạp-bộ-lọc-lớn-easylist--easyprivacy--ublock--snapshot-dat)
-  - [1.3 Cấu hình chi tiết (`dict` config, `allow_domains`, `intercept_xhr`)](#13-cấu-hình-chi-tiết-dict-config-allow_domains-intercept_xhr)
-  - [1.4 Bật/tắt động theo từng `BrowserContext` hoặc từng `Tab`](#14-bậttắt-động-theo-từng-browsercontext-hoặc-từng-tab)
-  - [1.5 Lưu ý khi chặn quảng cáo trên YouTube / Facebook / kết hợp `tab.route()`](#15-lưu-ý-khi-chặn-quảng-cáo-trên-youtube--facebook--kết-hợp-tabroute)
-- [2. Chạy song song với `BrowserPool` & `run_parallel`](#2-chạy-song-song-với-browserpool--run_parallel)
-  - [2.1 Chọn chế độ: `mode="context"` vs `mode="browser"`](#21-chọn-chế-độ-modecontext-vs-modebrowser)
-  - [2.2 Chạy nhanh 1 dòng với `run_parallel()`](#22-chạy-nhanh-1-dòng-với-run_parallel)
-  - [2.3 Dùng `BrowserPool` tái sử dụng (nhiều Chrome + xoay Proxy + Adblock dùng chung)](#23-dùng-browserpool-tái-sử-dụng-nhiều-chrome--xoay-proxy--adblock-dùng-chung)
-  - [2.4 Chạy nhiều profile cố định (`mode="browser"` + `user_data_dirs`)](#24-chạy-nhiều-profile-cố-định-modebrowser--user_data_dirs)
-  - [2.5 Xử lý lô lớn dạng streaming (`iter_completed`) & dừng sớm an toàn](#25-xử-lý-lô-lớn-dạng-streaming-iter_completed--dừng-sớm-an-toàn)
-  - [2.6 Retry, Timeout, `return_exceptions` và Tự phục hồi khi Crash](#26-retry-timeout-return_exceptions-và-tự-phục-hồi-khi-crash)
-- [3. Dùng với `threading` / `multiprocessing` thực sự](#3-dùng-với-threading--multiprocessing-thực-sự)
-- [4. Bảng tham số nhanh](#4-bảng-tham-số-nhanh)
+Practical guide for two core features in `best-driver`:
+1. **Native Rust Adblock (`AdblockEngine`)** — runs outside the Python GIL inside the Tokio CDP multiplexer, with zero MITM (100% TLS/JA4 parity) and no `--load-extension`.
+2. **High-Performance Concurrency (`BrowserPool` & `run_parallel`)** — manages concurrent workloads using lightweight isolated `BrowserContext`s or dedicated `Browser` processes, sharing one compiled Rust adblock engine, rotating proxies, handling retries/timeouts, and auto-recovering crashed Chromium instances.
 
 ---
 
-## 1. Chặn quảng cáo Native Rust (`AdblockEngine`)
+## Table of Contents
 
-### 1.1 Bật nhanh 1 dòng (`adblock=True`)
+- [1. Native Rust Adblock (`AdblockEngine`)](#1-native-rust-adblock-adblockengine)
+  - [1.1 One-Line Quickstart (`adblock=True`)](#11-one-line-quickstart-adblocktrue)
+  - [1.2 Loading Large Filter Lists (EasyList / EasyPrivacy / uBlock) & Binary `.dat` Snapshots](#12-loading-large-filter-lists-easylist--easyprivacy--ublock--binary-dat-snapshots)
+  - [1.3 Detailed Configuration (`dict` config, `allow_domains`, `intercept_xhr`)](#13-detailed-configuration-dict-config-allow_domains-intercept_xhr)
+  - [1.4 Runtime Toggle per `BrowserContext` or `Tab`](#14-runtime-toggle-per-browsercontext-or-tab)
+  - [1.5 Notes on YouTube, Facebook, Proxies & `tab.route()`](#15-notes-on-youtube-facebook-proxies--tabroute)
+- [2. Concurrent Execution with `BrowserPool` & `run_parallel`](#2-concurrent-execution-with-browserpool--run_parallel)
+  - [2.1 Choosing a Mode: `mode="context"` vs `mode="browser"`](#21-choosing-a-mode-modecontext-vs-modebrowser)
+  - [2.2 One-Line Batch Execution with `run_parallel()`](#22-one-line-batch-execution-with-run_parallel)
+  - [2.3 Reusable `BrowserPool` (Multi-Chrome + Proxy Rotation + Shared Adblock)](#23-reusable-browserpool-multi-chrome--proxy-rotation--shared-adblock)
+  - [2.4 Persistent Multi-Profile Execution (`mode="browser"` + `user_data_dirs`)](#24-persistent-multi-profile-execution-modebrowser--user_data_dirs)
+  - [2.5 Streaming Large Batches (`iter_completed`) & Safe Early Break](#25-streaming-large-batches-iter_completed--safe-early-break)
+  - [2.6 Retries, Timeouts, `return_exceptions`, and Crash Auto-Recovery](#26-retries-timeouts-return_exceptions-and-crash-auto-recovery)
+- [3. Using Real `threading` / `multiprocessing`](#3-using-real-threading--multiprocessing)
+- [4. Quick Parameter Reference](#4-quick-parameter-reference)
 
-Chỉ cần truyền `adblock=True` vào `best_driver.start(...)` hoặc `best_driver.connect(...)`:
+---
+
+## 1. Native Rust Adblock (`AdblockEngine`)
+
+### 1.1 One-Line Quickstart (`adblock=True`)
+
+Pass `adblock=True` to `best_driver.start(...)` or `best_driver.connect(...)`:
 
 ```python
 import asyncio
@@ -42,26 +42,26 @@ async def main() -> None:
         tab = await browser.get("https://www.speedtest.net/", wait_until="domcontentloaded")
         await tab.sleep(2.0)
 
-        print("Thống kê Tab:", tab.adblock_stats())
+        print("Tab stats:", tab.adblock_stats())
         # {'checked': ..., 'blocked': ..., 'redirected': ..., 'rewritten': ..., 'cosmetic_injected': ...}
-        print("Thống kê Browser:", browser.adblock_stats())
+        print("Browser stats:", browser.adblock_stats())
 
 
 if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-Mặc định (`adblock=True`) đã tích hợp sẵn:
-- Chặn mạng các mạng quảng cáo & tracker phổ biến (DoubleClick, Google Ads, Taboola, Outbrain, PopAds, PopCash, ExoClick, TrafficJunky, MGID, PropellerAds, v.v.).
-- **Surrogate Redirects (`$redirect`)**: trả về stub `200 OK` cho `adsbygoogle.js`, `analytics.js`, `ga.js`, `gtm.js`, `gpt.js`, `1x1.gif`, `noopjs`,... để không làm gãy site có kiểm tra anti-adblock.
-- **Cosmetic Hiding (`##`, `#@#`, `:style()`)**: ẩn banner qua `document.adoptedStyleSheets` (vượt strict CSP `style-src 'none'`, không sửa DOM `<body>`, không bật `Runtime.enable`).
-- **uBlock Scriptlets (`##+js(...)`)**: hỗ trợ sẵn `set-constant`, `json-prune`, `json-prune-objects`, `no-window-open-if`, `no-setTimeout-if`, `abort-on-property-read/write`,... bao gồm rule cho YouTube & Facebook Sponsored.
+Built-in defaults (`adblock=True`) include:
+- Network blocking for major ad networks and trackers (DoubleClick, Google Ads, Taboola, Outbrain, PopAds, PopCash, ExoClick, TrafficJunky, MGID, PropellerAds, etc.).
+- **Surrogate Redirects (`$redirect`)**: returns `200 OK` drop-in stubs for `adsbygoogle.js`, `analytics.js`, `ga.js`, `gtm.js`, `gpt.js`, `1x1.gif`, `noopjs`, etc. so anti-adblock checks and callbacks keep working.
+- **Cosmetic Hiding (`##`, `#@#`, `:style()`)**: hides ad containers via `document.adoptedStyleSheets` (bypasses strict `Content-Security-Policy: style-src 'none'`, makes zero `<body>` DOM mutations, and never enables `Runtime.enable`).
+- **uBlock Scriptlets (`##+js(...)`)**: built-in `set-constant`, `json-prune`, `json-prune-objects`, `no-window-open-if`, `no-setTimeout-if`, `abort-on-property-read/write`, etc., including rules for YouTube and Facebook Sponsored posts.
 
 ---
 
-### 1.2 Nạp bộ lọc lớn (EasyList / EasyPrivacy / uBlock) & Snapshot `.dat`
+### 1.2 Loading Large Filter Lists (EasyList / EasyPrivacy / uBlock) & Binary `.dat` Snapshots
 
-Nếu muốn chặn cực mạnh với bộ lọc đầy đủ (~100k–150k rules), hãy compile 1 lần ra file nhị phân `.dat`. Các lần chạy sau chỉ mất **~4–5 ms** để nạp lại, và tốc độ so khớp chỉ **~3.7 µs/request**:
+For full-strength filtering (~100k–150k rules), compile once into a binary `.dat` snapshot. Subsequent runs reload in **~4–5 ms** and match at **~3.7 µs/request**:
 
 ```python
 import asyncio
@@ -73,16 +73,15 @@ SNAPSHOT = Path("filters.dat")
 
 def load_engine() -> best_driver.AdblockEngine:
     if SNAPSHOT.exists():
-        # Nạp lại siêu nhanh (~4-5 ms)
+        # Near-instant reload (~4-5 ms)
         return best_driver.AdblockEngine.from_snapshot(SNAPSHOT)
 
-    # Compile 1 lần từ các file filter chuẩn ABP / uBlock
+    # Compile once from standard ABP / uBlock filter lists
     engine = best_driver.AdblockEngine(
         lists=[
             "easylist.txt",
             "easyprivacy.txt",
             "ublock-filters.txt",
-            "abpvn.txt",  # bộ lọc Việt Nam (nếu cần)
         ],
         rules=[
             "||custom-ads.example^",
@@ -90,7 +89,7 @@ def load_engine() -> best_driver.AdblockEngine:
         ],
         include_defaults=True,
     )
-    engine.save_snapshot(SNAPSHOT)  # Ghi nguyên tử (an toàn đa tiến trình)
+    engine.save_snapshot(SNAPSHOT)  # Atomic write (safe across processes)
     return engine
 
 
@@ -107,7 +106,7 @@ if __name__ == "__main__":
 
 ---
 
-### 1.3 Cấu hình chi tiết (`dict` config, `allow_domains`, `intercept_xhr`)
+### 1.3 Detailed Configuration (`dict` config, `allow_domains`, `intercept_xhr`)
 
 ```python
 async with await best_driver.start(
@@ -119,12 +118,12 @@ async with await best_driver.start(
             "||example.com^$removeparam=utm_source",
             "example.com##.sponsored-box",
         ],
-        "lists": ["easylist.txt"],       # tùy chọn: file text hoặc .dat
+        "lists": ["easylist.txt"],       # optional: text filter lists or .dat snapshots
         "include_defaults": True,
-        "cosmetic": True,                # bật ẩn CSS + scriptlet
-        "surrogates": True,              # trả stub 200 OK thay vì hard-block khi gặp $redirect
-        "intercept_xhr": False,          # mặc định False để không làm khựng API streaming (YouTube Shorts)
-        "allow_domains": [               # bỏ qua adblock cho các domain (và subdomain) này
+        "cosmetic": True,                # enable CSS hiding + scriptlets
+        "surrogates": True,              # return 200 OK stubs instead of hard-blocking on $redirect
+        "intercept_xhr": False,          # default False so streaming POST APIs (YouTube Shorts) never stall
+        "allow_domains": [               # bypass adblock on these domains (and subdomains)
             "checkout.myshop.com",
             "payment.example.com",
         ],
@@ -133,16 +132,16 @@ async with await best_driver.start(
     tab = await browser.get("https://example.com")
 ```
 
-> **Khi nào bật `intercept_xhr=True`?**
-> Mặc định `intercept_xhr=False` sẽ chặn các loại tài nguyên `Document`, `Script`, `Image`, `Stylesheet`, `Media`, `Font`, `Ping`, `Other` và bỏ qua `XHR`/`Fetch` để tránh `DevToolsURLLoaderInterceptor` của Chromium làm khựng các request streaming POST (như YouTube Shorts). Chỉ bật `intercept_xhr=True` khi bạn thực sự cần áp dụng rule `$xhr` hoặc `$removeparam` cho các lệnh `fetch()` / `XMLHttpRequest` chạy bên trong trang.
+> **When should you enable `intercept_xhr=True`?**
+> By default (`intercept_xhr=False`), CDP `Fetch.enable` intercepts `Document`, `Script`, `Image`, `Stylesheet`, `Media`, `Font`, `Ping`, and `Other` while skipping `XHR`/`Fetch` so Chromium's `DevToolsURLLoaderInterceptor` never stalls streaming `POST` requests (such as YouTube Shorts). Enable `intercept_xhr=True` only when you explicitly need `$xhr` or `$removeparam` rules applied to in-page `fetch()` / `XMLHttpRequest` calls.
 
 ---
 
-### 1.4 Bật/tắt động theo từng `BrowserContext` hoặc từng `Tab`
+### 1.4 Runtime Toggle per `BrowserContext` or `Tab`
 
 ```python
 async with await best_driver.start(headless=True, adblock=True) as browser:
-    # Context A thừa hưởng adblock từ Browser; Context B tắt hẳn adblock
+    # Context A inherits Browser adblock; Context B disables it completely
     async with (
         await browser.new_context() as ctx_clean,
         await browser.new_context(adblock=False) as ctx_raw,
@@ -150,7 +149,7 @@ async with await best_driver.start(headless=True, adblock=True) as browser:
         tab_a = await ctx_clean.get("https://example.com")
         tab_b = await ctx_raw.get("https://example.com")
 
-    # Bật/tắt trực tiếp trên 1 tab đang mở
+    # Toggle directly on an open tab
     tab = await browser.main_tab()
     await tab.set_adblock(False)
     await tab.reload()
@@ -159,28 +158,28 @@ async with await best_driver.start(headless=True, adblock=True) as browser:
 
 ---
 
-### 1.5 Lưu ý khi chặn quảng cáo trên YouTube / Facebook / kết hợp `tab.route()`
+### 1.5 Notes on YouTube, Facebook, Proxies & `tab.route()`
 
-- **YouTube / Facebook**: `adblock=True` mặc định đã xử lý sẵn `ytInitialPlayerResponse` (pruning `adPlacements` / `playerAds` + bảo vệ `Shorts`) và lọc bài Sponsored GraphQL/DOM trên Facebook mà không làm hỏng player.
-- **Kết hợp `tab.route()`**: khi bạn gắn `await tab.route(...)` trong Python, Rust vẫn tự động chạy **cosmetic hiding** ở nền và phối hợp kiểm tra mạng trước khi giao request cho handler `route`. Khi gọi `await tab.unroute()`, vòng lặp Rust `Fetch` tự động được khôi phục nguyên trạng.
-- **Kết hợp Proxy có user/pass (`http://user:pass@host:port`)**: vòng lặp Tokio xử lý đồng thời cả `Fetch.authRequired` (proxy auth) lẫn lọc quảng cáo trên cùng một đường ống, không xung đột.
+- **YouTube / Facebook**: `adblock=True` handles `ytInitialPlayerResponse` out of the box (pruning `adPlacements` / `playerAds` while keeping Shorts smooth) and filters Facebook Sponsored GraphQL/DOM items without breaking media playback.
+- **Coexistence with `tab.route()`**: when a Python handler is attached via `await tab.route(...)`, Rust continues running **cosmetic hiding** in the background and evaluates network adblock rules before dispatching requests to your route callback. Calling `await tab.unroute()` automatically restores the native Rust `Fetch` loop.
+- **Authenticated Proxies (`http://user:pass@host:port`)**: the Tokio loop handles both `Fetch.authRequired` (proxy authentication) and adblock filtering on the same pipeline with zero conflicts.
 
 ---
 
-## 2. Chạy song song với `BrowserPool` & `run_parallel`
+## 2. Concurrent Execution with `BrowserPool` & `run_parallel`
 
-### 2.1 Chọn chế độ: `mode="context"` vs `mode="browser"`
+### 2.1 Choosing a Mode: `mode="context"` vs `mode="browser"`
 
-| Chế độ | Kiến trúc | RAM tiêu thụ | Khi nào nên chọn |
+| Mode | Architecture | Memory Usage | When to Use |
 | :--- | :--- | :--- | :--- |
-| **`mode="context"`** *(mặc định)* | `1..K` Chrome (`browsers=1` mặc định), mỗi job chạy trong 1 `BrowserContext` cô lập (cookie, `localStorage`, proxy riêng) rồi tự `close()`. | **Rất nhẹ** (nhẹ hơn 5–10× so với mở nhiều Chrome). | Crawl/scrape hàng trăm–nghìn URL, check link, xoay proxy theo từng job, không cần lưu profile dài hạn ra ổ cứng. |
-| **`mode="browser"`** | `N` tiến trình Chrome độc lập (`concurrency=N`), mỗi worker sở hữu 1 Chrome + `user_data_dir` riêng. | Cao hơn (~150–300 MB / Chrome). | Chạy nhiều tài khoản với `user_data_dir` lưu cookie dài hạn, cần cách ly tiến trình OS tuyệt đối. |
+| **`mode="context"`** *(default)* | `1..K` Chromium processes (`browsers=1` default); each job runs in a fresh isolated `BrowserContext` (separate cookies, `localStorage`, proxy) and disposes on exit. | **Very low** (~5–10× less RAM than spawning one Chrome per worker). | Crawling/scraping hundreds or thousands of URLs, link checking, per-job proxy rotation, stateless sessions. |
+| **`mode="browser"`** | `N` independent Chromium processes (`concurrency=N`); each worker owns a dedicated browser + `user_data_dir`. | Higher (~150–300 MB / Chrome). | Running multiple accounts with persistent disk profiles (`user_data_dir`), or when full OS-process isolation is required. |
 
 ---
 
-### 2.2 Chạy nhanh 1 dòng với `run_parallel()`
+### 2.2 One-Line Batch Execution with `run_parallel()`
 
-Phù hợp cho tác vụ chạy 1 lần, tự mở pool, tự giữ đúng thứ tự kết quả theo danh sách đầu vào, và tự đóng toàn bộ Chrome khi xong:
+Best for one-shot batches — automatically launches the pool, preserves input ordering in results, and shuts down every browser cleanly:
 
 ```python
 import asyncio
@@ -201,12 +200,12 @@ async def main() -> None:
     results = await best_driver.run_parallel(
         urls,
         scrape_title,
-        concurrency=5,         # tối đa 5 worker chạy cùng lúc
-        mode="context",        # nhẹ RAM, mỗi URL 1 context sạch
+        concurrency=5,         # up to 5 concurrent workers
+        mode="context",        # low RAM, fresh context per URL
         headless=True,
-        adblock=True,          # chia sẻ 1 engine adblock Rust cho toàn pool
-        retries=1,             # lỗi mạng thì thử lại 1 lần
-        timeout=20.0,          # mỗi job tối đa 20 giây
+        adblock=True,          # single shared Rust adblock engine for the entire pool
+        retries=1,             # retry once on transient errors
+        timeout=20.0,          # 20s max per attempt
     )
     for row in results:
         print(row)
@@ -218,9 +217,9 @@ if __name__ == "__main__":
 
 ---
 
-### 2.3 Dùng `BrowserPool` tái sử dụng (nhiều Chrome + xoay Proxy + Adblock dùng chung)
+### 2.3 Reusable `BrowserPool` (Multi-Chrome + Proxy Rotation + Shared Adblock)
 
-Khi cần chạy nhiều batch liên tiếp trên cùng một pool trình duyệt (không tốn thời gian khởi động lại Chrome):
+Use `BrowserPool` when running multiple consecutive batches against warm browsers (avoiding repeated Chromium startup overhead):
 
 ```python
 import asyncio
@@ -238,10 +237,10 @@ async def main() -> None:
     async with best_driver.BrowserPool(
         concurrency=6,
         mode="context",
-        browsers=2,                                   # dàn 6 context qua 2 tiến trình Chrome
+        browsers=2,                                   # spread 6 contexts across 2 Chromium processes
         headless=True,
-        adblock={"lists": ["filters.dat"]},           # nạp/compile 1 lần, dùng chung cả 2 Chrome
-        proxies=[                                     # tự xoay proxy cho từng job
+        adblock={"lists": ["filters.dat"]},           # loaded/compiled once, shared across both Chromes
+        proxies=[                                     # round-robin proxy rotation per job
             "http://user1:pass1@proxy1:8080",
             "http://user2:pass2@proxy2:8080",
         ],
@@ -250,10 +249,10 @@ async def main() -> None:
         retry_delay=0.5,
         timeout=25.0,
     ) as pool:
-        # Chạy cả batch theo đúng thứ tự input
+        # Run a full batch preserving input order
         titles = await pool.map(urls, fetch_page, return_exceptions=True)
 
-        # Hoặc chạy lẻ 1 job bất kỳ trên pool đang mở
+        # Or submit an ad-hoc single job on the warm pool
         single = await pool.run(lambda tab: tab.evaluate("navigator.userAgent"))
 
         print("Pool stats:", pool.stats())
@@ -266,9 +265,9 @@ if __name__ == "__main__":
 
 ---
 
-### 2.4 Chạy nhiều profile cố định (`mode="browser"` + `user_data_dirs`)
+### 2.4 Persistent Multi-Profile Execution (`mode="browser"` + `user_data_dirs`)
 
-Mỗi worker gắn cố định với một thư mục `user_data_dir` và một proxy riêng. Sau mỗi job, pool tự đóng worker tab + dọn mọi popup `target="_blank"` phát sinh nhưng vẫn giữ anchor tab và cookie/storage trong profile disk:
+Each worker slot is bound to a dedicated `user_data_dir` and proxy. After each job, the pool closes the worker tab and sweeps any stray `target="_blank"` popups while keeping the anchor tab alive and preserving on-disk cookies/storage:
 
 ```python
 import asyncio
@@ -285,6 +284,7 @@ async def main() -> None:
         concurrency=3,
         mode="browser",
         headless=False,
+        # hide_window=True,  # Windows: real headful Chrome cloaked invisibly (no taskbar/focus steal)
         user_data_dirs=[
             "./profiles/acc_01",
             "./profiles/acc_02",
@@ -308,68 +308,69 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-> Lưu ý: trong `mode="browser"`, mỗi thư mục trong `user_data_dirs` phải khác nhau (tránh 2 Chrome khóa chung 1 profile), và số lượng thư mục phải `>= concurrency`. Tham số `context_kwargs` chỉ áp dụng cho `mode="context"`.
+> Note: In `mode="browser"`, every directory in `user_data_dirs` must be distinct (preventing Chrome profile-lock contention), and the list length must be `>= concurrency`. `context_kwargs` applies to `mode="context"` only.
 
 ---
 
-### 2.5 Xử lý lô lớn dạng streaming (`iter_completed`) & dừng sớm an toàn
+### 2.5 Streaming Large Batches (`iter_completed`) & Safe Early Break
 
-Với danh sách hàng nghìn URL (hoặc generator), dùng `pool.iter_completed(...)` để nhận `(index, item, result)` ngay khi từng job xong mà không phải chờ job chậm nhất, tốn bộ nhớ chỉ `O(concurrency)`:
+For thousands of URLs (or lazy generators), use `pool.iter_completed(...)` to yield `(index, item, result)` as each job finishes with bounded `O(concurrency)` memory:
 
 ```python
 async with best_driver.BrowserPool(concurrency=5, adblock=True) as pool:
-    # Dùng `async with` khi có khả năng `break` sớm để huỷ ngay worker còn lại
+    # Wrap with `async with` when breaking early so in-flight workers cancel cleanly
     async with pool.iter_completed(huge_url_generator(), fetch_page, return_exceptions=True) as stream:
         async for idx, url, result in stream:
             if isinstance(result, Exception):
-                print(f"[{idx}] Lỗi {url}: {result}")
+                print(f"[{idx}] Error {url}: {result}")
                 continue
-            print(f"[{idx}] Xong {url} -> {result}")
-            if "từ-khóa-cần-tìm" in result:
-                break  # Huỷ ngay các tab/context đang chạy dở, zero leak
+            print(f"[{idx}] Done {url} -> {result}")
+            if "target-keyword" in result:
+                break  # Cancels remaining in-flight tabs/contexts immediately, zero leaks
 ```
 
 ---
 
-### 2.6 Retry, Timeout, `return_exceptions` và Tự phục hồi khi Crash
+### 2.6 Retries, Timeouts, `return_exceptions`, and Crash Auto-Recovery
 
-- **`retries=N, retry_delay=0.5`**: tự động chạy lại job tối đa `N` lần nếu gặp lỗi mạng, timeout, hoặc trang crash.
-- **`timeout=20.0`**: giới hạn thời gian tối đa cho mỗi lần thử của job (`asyncio.TimeoutError`).
-- **`return_exceptions=False` (mặc định)**: fail-fast — job đầu tiên lỗi hẳn (sau khi hết retry) sẽ huỷ sạch các worker đang chạy cùng batch và raise exception đó.
-- **`return_exceptions=True`**: không dừng các job khác; trả object `Exception` ngay tại đúng vị trí của job lỗi trong danh sách kết quả.
-- **`restart_on_crash=True` (mặc định)**: nếu tiến trình Chrome bị crash/ngắt kết nối giữa chừng, pool tự động khởi động lại đúng slot Chrome đó (giữ nguyên `user_data_dir`, `proxy`, `adblock`) và cộng dồn lại `adblock_stats()` không bị mất số liệu.
-
----
-
-## 3. Dùng với `threading` / `multiprocessing` thực sự
-
-Ngoài `BrowserPool` (khuyến nghị cho đa số tác vụ), nhân Rust của `best-driver` đã đảm bảo an toàn khi bạn vẫn muốn tự dùng `ThreadPoolExecutor` hoặc `multiprocessing`:
-
-- **Chia sẻ `AdblockEngine` giữa nhiều Python thread**: `AdblockEngine` là `Send + Sync` thuần Rust — tạo 1 lần ở thread chính rồi truyền vào `start(adblock=engine)` ở mọi thread khác mà không cần `Lock`.
-- **Chia sẻ file `.dat` giữa nhiều OS process (`multiprocessing`)**: `save_snapshot()` dùng ghi tạm + `rename` nguyên tử có retry, không bị corrupt file trên Windows/Linux.
-- **Khởi chạy song song nhiều Chrome từ nhiều process**: dùng `--remote-debugging-port=0` cấp port nguyên tử từ OS nên không bị đụng port hay đụng thư mục profile tạm.
-- **Quy tắc quan trọng**:
-  - Mỗi `Browser` / `Tab` phải được `await` trên **đúng `asyncio` event loop** đã tạo ra nó (mỗi thread tự gọi `asyncio.run(...)` + `start()` riêng; không truyền `Tab` sang thread khác).
-  - Nếu trong worker của `BrowserPool` có đoạn xử lý CPU/I/O sync nặng (OpenCV, OCR, ghi DB sync), chỉ cần đẩy đoạn đó qua `await asyncio.to_thread(ham_nang, ...)` là không bao giờ chặn event loop.
+- **`retries=N, retry_delay=0.5`**: retries a failed job up to `N` times on network errors, timeouts, or page crashes.
+- **`timeout=20.0`**: hard deadline per job attempt (`asyncio.TimeoutError`).
+- **`return_exceptions=False` (default)**: fail-fast — the first unrecoverable failure cancels all remaining in-flight workers in the batch and re-raises the exception.
+- **`return_exceptions=True`**: continues running other jobs and places the `Exception` instance at that item's index in the result list.
+- **`restart_on_crash=True` (default)**: if a Chromium process crashes or disconnects mid-run, the pool automatically revives that exact slot (preserving `user_data_dir`, `proxy`, and `adblock`) and carries forward cumulative `adblock_stats()`.
 
 ---
 
-## 4. Bảng tham số nhanh
+## 3. Using Real `threading` / `multiprocessing`
+
+Beyond `BrowserPool` (recommended for most workloads), `best-driver`'s Rust core is concurrency-safe if you prefer `ThreadPoolExecutor` or `multiprocessing`:
+
+- **Sharing `AdblockEngine` across Python threads**: `AdblockEngine` is pure Rust `Send + Sync` — compile once on the main thread and pass `adblock=engine` into `start()` across worker threads without locks.
+- **Sharing `.dat` snapshots across OS processes (`multiprocessing`)**: `save_snapshot()` writes to a temp file and performs an atomic retry-safe `rename`, preventing corruption on Windows and Linux.
+- **Parallel Chromium spawns across processes**: launches with `--remote-debugging-port=0` (OS-assigned ephemeral port via `DevToolsActivePort`), avoiding port races and profile collisions.
+- **Important rules**:
+  - A `Browser` / `Tab` must always be `await`ed on the **same `asyncio` event loop** that created it (give each thread its own `asyncio.run(...)` + `start()` rather than passing a `Tab` across threads).
+  - If a `BrowserPool` worker performs heavy synchronous CPU/I/O work (OpenCV, OCR, blocking DB writes), offload that block with `await asyncio.to_thread(heavy_fn, ...)` so the event loop stays responsive.
+
+---
+
+## 4. Quick Parameter Reference
 
 ### `BrowserPool(...)` / `run_parallel(items, fn, ...)`
 
-| Tham số | Mặc định | Ý nghĩa |
+| Parameter | Default | Description |
 | :--- | :--- | :--- |
-| `concurrency` | `4` | Số worker chạy song song tối đa. |
-| `mode` | `"context"` | `"context"` (nhẹ RAM, cách ly cookie/proxy) hoặc `"browser"` (tách riêng từng Chrome). |
-| `browsers` | `None` | Số Chrome dùng trong `mode="context"` (mặc định `1`, hoặc bằng số `user_data_dirs`). |
-| `headless` | `True` | Chạy ẩn (`--headless=new`) hay mở cửa sổ (`False`). |
-| `stealth` | `"standard"` | `"standard"`, `"minimal"`, `"aggressive"`, hoặc `"off"`. |
-| `adblock` | `None` | `True`, `AdblockEngine`, `dict` config, đường dẫn `.txt`/`.dat`, rule `str`, hoặc `list[str]`. |
-| `proxy` / `proxies` | `None` | 1 proxy dùng chung hoặc danh sách proxy xoay vòng theo job (`context`) / theo slot (`browser`). |
-| `user_data_dirs` | `None` | Danh sách thư mục profile cố định (phải khác nhau và `>=` số Chrome). |
-| `context_kwargs` | `None` | Tuỳ chọn truyền vào `browser.new_context(...)` (chỉ dùng ở `mode="context"`). |
-| `retries` / `retry_delay` | `0` / `0.5` | Số lần thử lại khi lỗi và thời gian chờ giữa các lần thử (giây). |
-| `timeout` | `None` | Giới hạn thời gian mỗi lần chạy job (giây). |
-| `restart_on_crash` | `True` | Tự khởi động lại Chrome nếu tiến trình bị crash giữa chừng. |
-| `return_exceptions` | `False` | *(Chỉ có ở `map`, `iter_completed`, `run_parallel`)* Trả exception trong kết quả thay vì huỷ cả batch. |
+| `concurrency` | `4` | Maximum number of concurrent workers. |
+| `mode` | `"context"` | `"context"` (low RAM, isolated cookies/proxies) or `"browser"` (dedicated Chromium per worker). |
+| `browsers` | `None` | Number of Chromium instances in `mode="context"` (defaults to `1`, or `len(user_data_dirs)`). |
+| `headless` | `None` *(defaults to `True`, or `False` when `hide_window=True`)* | Run headless (`--headless=new`) or headful (`False`). |
+| `hide_window` | `False` | *(Windows)* Launches **real headful** Chromium cloaked natively in Rust via Win32 (`WS_EX_TOOLWINDOW \| WS_EX_LAYERED \| WS_EX_TRANSPARENT \| WS_EX_NOACTIVATE`, `alpha=0`, `ITaskbarList::DeleteTab`, `STARTF_FORCEOFFFEEDBACK` — zero screen flash, no Taskbar/Alt-Tab entry, no focus steal, no spinning busy cursor, full hardware GPU/rAF/`visibilityState="visible"`/screenshots/extensions). |
+| `stealth` | `"standard"` | `"standard"`, `"minimal"`, `"aggressive"`, or `"off"`. |
+| `adblock` | `None` | `True`, `AdblockEngine`, `dict` config, `.txt`/`.dat` path, rule `str`, or `list[str]`. |
+| `proxy` / `proxies` | `None` | Single shared proxy or list of proxies rotated per job (`context`) or per slot (`browser`). |
+| `user_data_dirs` | `None` | Distinct persistent profile directories (must be unique and `>=` browser count). |
+| `context_kwargs` | `None` | Extra kwargs forwarded to `browser.new_context(...)` (`mode="context"` only). |
+| `retries` / `retry_delay` | `0` / `0.5` | Retry count on failure and delay between retries (seconds). |
+| `timeout` | `None` | Per-attempt timeout (seconds). |
+| `restart_on_crash` | `True` | Automatically restart crashed Chromium worker slots. |
+| `return_exceptions` | `False` | *(`map`, `iter_completed`, `run_parallel` only)* Return exceptions inline instead of aborting the batch. |

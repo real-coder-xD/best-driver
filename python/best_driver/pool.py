@@ -156,7 +156,8 @@ class BrowserPool:
         *,
         mode: PoolMode = "context",
         browsers: Optional[int] = None,
-        headless: bool = True,
+        headless: Optional[bool] = None,
+        hide_window: bool = False,
         browser_path: Optional[PathLike] = None,
         extra_args: Optional[Sequence[str]] = None,
         stealth: str = "standard",
@@ -214,7 +215,8 @@ class BrowserPool:
         self._concurrency = concurrency
         self._mode: PoolMode = mode
         self._browser_count = browser_count
-        self._headless = headless
+        self._headless = (not hide_window) if headless is None else headless
+        self._hide_window = hide_window
         self._browser_path = os.fspath(browser_path) if browser_path is not None else None
         self._extra_args = list(extra_args) if extra_args is not None else None
         self._stealth = stealth
@@ -307,6 +309,7 @@ class BrowserPool:
 
         kwargs: Dict[str, Any] = {
             "headless": self._headless,
+            "hide_window": self._hide_window,
             "stealth": self._stealth,
             "adblock": self._shared_adblock,
         }
@@ -873,7 +876,8 @@ async def run_parallel(
     concurrency: int = 4,
     mode: PoolMode = "context",
     browsers: Optional[int] = None,
-    headless: bool = True,
+    headless: Optional[bool] = None,
+    hide_window: bool = False,
     browser_path: Optional[PathLike] = None,
     extra_args: Optional[Sequence[str]] = None,
     stealth: str = "standard",
@@ -898,7 +902,8 @@ async def run_parallel(
     concurrency: int = 4,
     mode: PoolMode = "context",
     browsers: Optional[int] = None,
-    headless: bool = True,
+    headless: Optional[bool] = None,
+    hide_window: bool = False,
     browser_path: Optional[PathLike] = None,
     extra_args: Optional[Sequence[str]] = None,
     stealth: str = "standard",
@@ -923,7 +928,8 @@ async def run_parallel(
     concurrency: int = 4,
     mode: PoolMode = "context",
     browsers: Optional[int] = None,
-    headless: bool = True,
+    headless: Optional[bool] = None,
+    hide_window: bool = False,
     browser_path: Optional[PathLike] = None,
     extra_args: Optional[Sequence[str]] = None,
     stealth: str = "standard",
@@ -947,7 +953,8 @@ async def run_parallel(
     concurrency: int = 4,
     mode: PoolMode = "context",
     browsers: Optional[int] = None,
-    headless: bool = True,
+    headless: Optional[bool] = None,
+    hide_window: bool = False,
     browser_path: Optional[PathLike] = None,
     extra_args: Optional[Sequence[str]] = None,
     stealth: str = "standard",
@@ -981,6 +988,7 @@ async def run_parallel(
         mode=mode,
         browsers=eff_browsers,
         headless=headless,
+        hide_window=hide_window,
         browser_path=browser_path,
         extra_args=extra_args,
         stealth=stealth,

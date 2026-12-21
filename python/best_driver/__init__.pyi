@@ -1965,6 +1965,7 @@ async def start(
     start_url: Optional[str] = None,
     stealth: StealthMode = "standard",
     adblock: Optional[AdblockOption] = None,
+    hide_window: bool = False,
 ) -> Browser:
     """Launch Chromium over a single flattened browser-level CDP WebSocket.
 
@@ -1978,6 +1979,7 @@ async def start(
         start_url: Optional initial URL argument passed to Chromium (`None` skips `about:blank` by default).
         stealth: Stealth profile — `"standard"` (zero-lie lazy prototype stealth + OS-consistent WebGL fallback), `"minimal"` (pure C++ flags + zero injected JS, Patchright-grade), `"aggressive"` (adds Canvas/Audio micro-noise), or `"off"`.
         adblock: Native Rust adblock configuration (`True`, `AdblockEngine`, config dict, filter file path, or rule list).
+        hide_window: Windows-only Win32 stealth cloak for headful Chromium (`headless=False`): hides the OS window from screen, Taskbar, and Alt-Tab (`WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`, alpha=0, `HWND_BOTTOM`, `--disable-features=CalculateNativeWinOcclusion`) while preserving real GPU rendering, `document.visibilityState == "visible"`, full rAF cadence, extensions/DRM, and screenshots. No-op when `headless=True` or on non-Windows OSes.
     """
     ...
 
@@ -2042,7 +2044,8 @@ class BrowserPool:
         *,
         mode: PoolMode = "context",
         browsers: Optional[int] = None,
-        headless: bool = True,
+        headless: Optional[bool] = None,
+        hide_window: bool = False,
         browser_path: Optional[PathLike] = None,
         extra_args: Optional[Sequence[str]] = None,
         stealth: StealthMode = "standard",
@@ -2167,7 +2170,8 @@ async def run_parallel(
     concurrency: int = 4,
     mode: PoolMode = "context",
     browsers: Optional[int] = None,
-    headless: bool = True,
+    headless: Optional[bool] = None,
+    hide_window: bool = False,
     browser_path: Optional[PathLike] = None,
     extra_args: Optional[Sequence[str]] = None,
     stealth: StealthMode = "standard",
@@ -2192,7 +2196,8 @@ async def run_parallel(
     concurrency: int = 4,
     mode: PoolMode = "context",
     browsers: Optional[int] = None,
-    headless: bool = True,
+    headless: Optional[bool] = None,
+    hide_window: bool = False,
     browser_path: Optional[PathLike] = None,
     extra_args: Optional[Sequence[str]] = None,
     stealth: StealthMode = "standard",
@@ -2217,7 +2222,8 @@ async def run_parallel(
     concurrency: int = 4,
     mode: PoolMode = "context",
     browsers: Optional[int] = None,
-    headless: bool = True,
+    headless: Optional[bool] = None,
+    hide_window: bool = False,
     browser_path: Optional[PathLike] = None,
     extra_args: Optional[Sequence[str]] = None,
     stealth: StealthMode = "standard",

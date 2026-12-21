@@ -611,7 +611,7 @@ Run high-concurrency scraping or multi-session automation without hand-rolling `
 - **Shared native Rust `AdblockEngine`:** custom rules, filter lists, or `.dat` snapshots are compiled once at pool startup and shared lock-free across all browsers and contexts.
 - **Auto-recovery & zero leaks:** automatically restarts crashed Chromium slots (`restart_on_crash=True`), supports per-job `timeout` and `retries`, and disposes every tab/context cleanly even on exceptions or early loop breaks.
 
-> Full Vietnamese guide for Native Rust Adblock + `BrowserPool` / `run_parallel` / Concurrency: [`docs/GUIDE_ADBLOCK_AND_POOL.md`](docs/GUIDE_ADBLOCK_AND_POOL.md).
+> Full deep-dive guide for Native Rust Adblock + `BrowserPool` / `run_parallel` / Concurrency: [`docs/GUIDE_ADBLOCK_AND_POOL.md`](docs/GUIDE_ADBLOCK_AND_POOL.md).
 
 ### 1. One-Liner (`run_parallel`)
 
@@ -979,10 +979,11 @@ async def start(
     start_url: Optional[str] = None,
     stealth: StealthMode = "standard",
     adblock: Optional[AdblockOption] = None,
+    hide_window: bool = False,
 ) -> Browser
 ```
 
-Launches Chromium with `--remote-debugging-port=0` (kernel-atomic port allocation via `DevToolsActivePort` for zero port races across parallel threads/processes), connects a single browser-level CDP WebSocket, strips `HeadlessChrome` UA/Client Hints if running headless, and arms `Target.setAutoAttach` for popups and OOPIFs. Pass `adblock=True`, an `AdblockEngine`, a config `dict`, a filter list / `.dat` file `Path`, or a list of ABP/uBO rules to enable native Rust adblocking across all tabs and popups. By default `start_url=None` skips appending `about:blank` (so Chromium opens its native New Tab page, respects persistent profile restore, and avoids duplicate blank tabs when URLs or `--no-startup-window` are passed); pass `start_url="about:blank"` or `start_url="https://..."` to open a specific page on launch. `stealth` selects `"standard"` (zero-lie lazy prototype stealth + OS-consistent WebGL software fallback), `"minimal"` (zero injected JS, pure C++ flags + CDP), `"aggressive"` (adds Canvas/Audio micro-noise), or `"off"`. Set `keep_open=True` to leave Chromium running independently after `stop()`, `async with`, or Python exit.
+Launches Chromium with `--remote-debugging-port=0` (kernel-atomic port allocation via `DevToolsActivePort` for zero port races across parallel threads/processes), connects a single browser-level CDP WebSocket, strips `HeadlessChrome` UA/Client Hints if running headless, and arms `Target.setAutoAttach` for popups and OOPIFs. Pass `hide_window=True` (with `headless=False`, Windows-only) to run genuine headful Chromium invisibly via native Rust Win32 layered cloaking (`WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`, alpha=0, `HWND_BOTTOM`, `--disable-features=CalculateNativeWinOcclusion`) — zero Taskbar/Alt-Tab entry, zero focus stealing, full GPU/rAF rendering, `document.visibilityState == "visible"`, extensions/DRM, and screenshots. Pass `adblock=True`, an `AdblockEngine`, a config `dict`, a filter list / `.dat` file `Path`, or a list of ABP/uBO rules to enable native Rust adblocking across all tabs and popups. By default `start_url=None` skips appending `about:blank` (so Chromium opens its native New Tab page, respects persistent profile restore, and avoids duplicate blank tabs when URLs or `--no-startup-window` are passed); pass `start_url="about:blank"` or `start_url="https://..."` to open a specific page on launch. `stealth` selects `"standard"` (zero-lie lazy prototype stealth + OS-consistent WebGL software fallback), `"minimal"` (zero injected JS, pure C++ flags + CDP), `"aggressive"` (adds Canvas/Audio micro-noise), or `"off"`. Set `keep_open=True` to leave Chromium running independently after `stop()`, `async with`, or Python exit.
 
 #### `best_driver.connect(...)`
 
@@ -1062,7 +1063,7 @@ Safely removes stale `best_driver_profile_*` temporary directories (and optional
 
 | Member | Signature / Type | Description |
 | :--- | :--- | :--- |
-| `BrowserPool(...)` | `(concurrency=4, *, mode="context", browsers=None, headless=True, stealth="standard", adblock=None, proxy=None, proxies=None, user_data_dirs=None, context_kwargs=None, retries=0, retry_delay=0.5, timeout=None, restart_on_crash=True)` | Managed concurrent pool over isolated `BrowserContext`s (`mode="context"`) or dedicated Chromium processes (`mode="browser"`). |
+| `BrowserPool(...)` | `(concurrency=4, *, mode="context", browsers=None, headless=None, hide_window=False, stealth="standard", adblock=None, proxy=None, proxies=None, user_data_dirs=None, context_kwargs=None, retries=0, retry_delay=0.5, timeout=None, restart_on_crash=True)` | Managed concurrent pool over isolated `BrowserContext`s (`mode="context"`) or dedicated Chromium processes (`mode="browser"`). Passing `hide_window=True` defaults `headless=False` and cloaks windows on Windows via Win32. |
 | `start()` / `stop()` / `async with` | `async () -> BrowserPool` / `async () -> None` | Launches or cleanly closes all Chromium slots in the pool (pre-compiling any custom `adblock` config once). |
 | `run()` | `async (fn: Callable[[Tab], Awaitable[R]], *, retries=None, timeout=None) -> R` | Runs a single async job `fn(tab)` on the next available worker. |
 | `map()` | `async (items, fn: Callable[[Tab, T], Awaitable[R]], *, return_exceptions=False, retries=None, timeout=None) -> list[R]` | Runs `fn(tab, item)` concurrently up to `concurrency` in O(`concurrency`) memory, preserving input order. |

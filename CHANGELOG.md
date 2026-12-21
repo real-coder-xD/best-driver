@@ -2,6 +2,17 @@
 
 All notable changes to `best-driver` are documented in this file.
 
+## [0.5.3] - 2026-12-21
+
+### Added
+- **Native Rust Win32 Headful Window Cloaking (`hide_window=True`)** (`src/browser.rs`, `src/lib.rs`, `python/best_driver/pool.py`, `python/best_driver/__init__.pyi`):
+  - Added `hide_window: bool = False` to `best_driver.start(...)`, `BrowserPool(...)`, and `run_parallel(...)` (Windows-only, safe no-op on macOS/Linux; `BrowserPool`/`run_parallel` automatically default `headless=False` when `hide_window=True`).
+  - Launches **real headful Chromium** with zero screen flash (`--window-position=-32000,-32000` + `--disable-features=...,CalculateNativeWinOcclusion`), cloaked natively via raw Win32 FFI (`user32.dll`, `ole32.dll`, `kernel32.dll`, zero external crates) on a dedicated lightweight watcher thread:
+    - Applies `WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` with `SetLayeredWindowAttributes(alpha=0)` and COM `ITaskbarList::DeleteTab` (without `ShowWindow(SW_HIDE)`) so the browser is invisible on screen, absent from Taskbar and Alt-Tab, and click-through while preserving full desktop GPU rendering, `requestAnimationFrame`, `document.visibilityState === "visible"`, valid `screenX/Y` (`(10, 10)`), full-page/element screenshots, downloads, and Chromium extensions.
+    - Also cloaks spawned popup OS windows (`window.open(...)`), preserves cloaking across `bring_to_front()`, `set_window_bounds()`, `BrowserPool` crash revivals, and `keep_open=True` + `connect()`, and preserves explicit user `--window-position=`.
+    - Spawns background Windows Chromium (`headless || hide_window`) via `CreateProcessW` with `STARTF_FORCEOFFFEEDBACK` (`0x0000_0080`), completely eliminating the Windows spinning app-starting busy mouse cursor (`IDC_APPSTARTING`) and preventing foreground focus stealing across single and multi-browser pools without `AttachThreadInput`.
+- **English Deep-Dive Guide (`docs/GUIDE_ADBLOCK_AND_POOL.md`)**: Converted `docs/GUIDE_ADBLOCK_AND_POOL.md` to English covering Native Rust Adblock, `.dat` snapshots, `BrowserPool`, `run_parallel`, `hide_window=True`, and multithreading/multiprocessing safety.
+
 ## [0.5.2] - 2026-12-21
 
 ### Added
