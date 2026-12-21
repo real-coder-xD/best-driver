@@ -906,6 +906,74 @@ await tab.swipe(120.0, 340.0, 380.0, 342.0)
    - Provides realistic fallback entries for `SpeechSynthesis.getVoices()`, `MediaDevices.enumerateDevices()`, `navigator.connection` (`4g`), `PluginArray` / `MimeTypeArray`, `window.chrome`, and `outerWidth` / `outerHeight` window frame offsets when headless omits them.
 7. **Biological Input Physics**: Cubic Bezier cursor arcs, micro-tremors, variable keystroke cadence, and S-curve swipe physics.
 
+### Invisible Real Headful Mode on Windows (`hide_window=True`)
+
+When strict anti-bot detectors differentiate `--headless=new` from a desktop browser (or when you need Chrome extensions, DRM, and real desktop GPU rendering without popping windows on screen), pass `hide_window=True` on Windows. `best-driver` spawns **real headful Chromium** with `STARTF_FORCEOFFFEEDBACK` (zero spinning busy cursor) and cloaks the window natively in Rust via Win32 (`WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`, `alpha=0`, `ITaskbarList::DeleteTab`, zero screen flash, zero Taskbar/Alt-Tab entry, zero focus steal) while keeping `document.visibilityState === "visible"`, `requestAnimationFrame`, `screenX/Y`, screenshots, downloads, and popup windows intact:
+
+```python
+import asyncio
+import best_driver
+
+
+async def main() -> None:
+    # Single invisible headful browser (Windows; safe no-op on macOS/Linux)
+    async with await best_driver.start(
+        headless=False,
+        hide_window=True,
+        adblock=True,
+    ) as browser:
+        tab = await browser.get("https://bot.sannysoft.com", wait_until="networkidle")
+        print("visibilityState:", await tab.evaluate("document.visibilityState"))  # "visible"
+        await tab.screenshot("invisible_headful.png", full_page=True)
+
+    # Works identically with BrowserPool / run_parallel (auto-defaults headless=False)
+    async def fetch_title(tab: best_driver.Tab, url: str) -> str:
+        await tab.get(url, wait_until="domcontentloaded")
+        return await tab.title()
+
+    titles = await best_driver.run_parallel(
+        ["https://example.com/?a=1", "https://example.com/?a=2"],
+        fetch_title,
+        concurrency=2,
+        mode="browser",
+        hide_window=True,
+        adblock=True,
+    )
+    print(titles)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+### Isolated World JS Evaluation (`evaluate(..., isolated=True)`)
+
+Anti-bot scripts (such as Rebrowser's `mainWorldExecution` detector) sometimes monkey-patch main-world DOM methods (e.g. `document.getElementsByClassName`) to catch automation scripts calling `Runtime.evaluate`. Pass `isolated=True` to execute your JavaScript inside a dedicated stealth CDP isolated world (`Page.createIsolatedWorld`, zero `Runtime.enable`) that reads the live DOM without touching main-world globals or triggering page-level traps:
+
+```python
+import asyncio
+import best_driver
+
+
+async def main() -> None:
+    async with await best_driver.start(headless=True) as browser:
+        tab = await browser.get("https://example.com", wait_until="load")
+
+        # Main world (default): sees page JS globals (e.g. window.__INITIAL_STATE__)
+        title = await tab.evaluate("document.title")
+
+        # Isolated world: shares the live DOM, completely insulated from main-world JS traps
+        links = await tab.evaluate(
+            "Array.from(document.querySelectorAll('a')).map(a => a.href)",
+            isolated=True,
+        )
+        print(title, links)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
 ### Verified Headless Benchmark (`bot.sannysoft.com`)
 
 Verified in `--headless=new` mode (`headless=True`) with strict CSS-class inspection (`failed` and `warn` counts across all 57 rows):
