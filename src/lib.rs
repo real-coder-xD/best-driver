@@ -2882,8 +2882,8 @@ impl PyEventStream {
                         return Ok(PyJson(Value::Null));
                     }
                     tokio::select! {
-                        _ = close_rx.changed() => {
-                            if *close_rx.borrow() {
+                        res = close_rx.changed() => {
+                            if res.is_err() || *close_rx.borrow() {
                                 return Ok(PyJson(Value::Null));
                             }
                             continue;
@@ -2897,8 +2897,8 @@ impl PyEventStream {
                     }
                 } else {
                     tokio::select! {
-                        _ = close_rx.changed() => {
-                            if *close_rx.borrow() {
+                        res = close_rx.changed() => {
+                            if res.is_err() || *close_rx.borrow() {
                                 return Ok(PyJson(Value::Null));
                             }
                             continue;

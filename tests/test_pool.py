@@ -401,8 +401,8 @@ def test_pool_retries_timeout_return_exceptions_and_fail_fast(pool_server: str) 
 
 def test_pool_iter_completed_streaming_and_early_break(pool_server: str) -> None:
     async def _run() -> None:
-        # Item 0 is slow (350ms), items 1..4 are fast (0ms) -> fast items should yield first
-        delays = [350, 0, 0, 0, 0]
+        # Item 0 is slow (900ms), items 1..4 are fast (0ms) -> fast items should yield first
+        delays = [900, 0, 0, 0, 0]
 
         async def fetch(tab: best_driver.Tab, item: Tuple[int, int]) -> str:
             idx, ms = item

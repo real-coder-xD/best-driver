@@ -2,6 +2,15 @@
 
 All notable changes to `best-driver` are documented in this file.
 
+## [0.5.5] - 2026-12-22
+
+### Fixed
+- **CDP WebSocket `CLOSE_WAIT` Leak, Watch Spin Loop & Late-Subscribe Hang (`src/cdp.rs`, `src/lib.rs`)**:
+  - Unified bidirectional socket teardown (`mark_closed`) so both the reader task (on Chrome crash / EOF / `Message::Close`) and the writer task (on `write.send()` IO error) atomically set `closed = true`, signal `close_tx.send(true)`, broadcast `_internal.wsClosed` once, and clear all in-flight `pending` RPCs immediately — waking the sibling task to close (with a 500ms sink timeout) and drop the TCP handle with zero `CLOSE_WAIT` sockets and zero 60s RPC hangs.
+  - Guarded every `tokio::sync::watch::Receiver::changed()` branch in `src/cdp.rs` and `PyEventStream::next()` (`src/lib.rs`) with `res.is_err() || *rx.borrow()`, and implemented `Drop for CdpConnection` calling `self.close()` — eliminating potential 100% CPU spin loops if a connection or event stream is dropped without calling `.close()`.
+  - Added `closed` and `close_rx` checks + `tokio::select!` wakeup to `SessionEventRx::recv()` so subscribing after WebSocket closure (or during broadcast lag) fails immediately instead of waiting for `timeout_ms`.
+  - Added Tokio unit tests verifying peer-crash writer wakeup / late-subscribe fast-fail and `Drop` without `.close()`, and stabilized timing jitter in `tests/test_pool.py`.
+
 ## [0.5.4] - 2026-12-22
 
 ### Added

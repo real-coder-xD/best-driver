@@ -33,6 +33,24 @@ pub struct CdpConnection {
     close_tx: watch::Sender<bool>,
 }
 
+async fn mark_closed(
+    closed: &AtomicBool,
+    close_tx: &watch::Sender<bool>,
+    event_tx: &broadcast::Sender<CdpEvent>,
+    pending: &Pending,
+) {
+    let was_open = !closed.swap(true, Ordering::SeqCst);
+    let _ = close_tx.send(true);
+    if was_open {
+        let _ = event_tx.send(CdpEvent {
+            session_id: None,
+            method: "_internal.wsClosed".to_string(),
+            params: Value::Null,
+        });
+    }
+    pending.lock().await.clear();
+}
+
 impl CdpConnection {
     pub async fn connect(ws_url: &str) -> DriverResult<Arc<Self>> {
         // Full-page screenshots and large response bodies can exceed tungstenite's default 16MB cap
@@ -50,11 +68,16 @@ impl CdpConnection {
 
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let pending_recv = Arc::clone(&pending);
-        let event_tx_clone = event_tx.clone();
+        let pending_write = Arc::clone(&pending);
+        let event_tx_read = event_tx.clone();
+        let event_tx_write = event_tx.clone();
         let closed = Arc::new(AtomicBool::new(false));
         let closed_recv = Arc::clone(&closed);
+        let closed_write = Arc::clone(&closed);
         let (close_tx, mut close_write_rx) = watch::channel(false);
         let mut close_read_rx = close_tx.subscribe();
+        let close_tx_read = close_tx.clone();
+        let close_tx_write = close_tx.clone();
 
         tokio::spawn(async move {
             loop {
@@ -62,8 +85,8 @@ impl CdpConnection {
                     break;
                 }
                 tokio::select! {
-                    _ = close_write_rx.changed() => {
-                        if *close_write_rx.borrow() {
+                    res = close_write_rx.changed() => {
+                        if res.is_err() || *close_write_rx.borrow() {
                             break;
                         }
                     }
@@ -71,6 +94,7 @@ impl CdpConnection {
                         match msg {
                             Some(m) => {
                                 if write.send(Message::Text(m.into())).await.is_err() {
+                                    mark_closed(&closed_write, &close_tx_write, &event_tx_write, &pending_write).await;
                                     break;
                                 }
                             }
@@ -79,7 +103,8 @@ impl CdpConnection {
                     }
                 }
             }
-            let _ = write.close().await;
+            // Bound sink close so a dead/half-open peer can never pin the TCP handle in CLOSE_WAIT
+            let _ = tokio::time::timeout(Duration::from_millis(500), write.close()).await;
         });
 
         tokio::spawn(async move {
@@ -88,8 +113,8 @@ impl CdpConnection {
                     break;
                 }
                 let item = tokio::select! {
-                    _ = close_read_rx.changed() => {
-                        if *close_read_rx.borrow() {
+                    res = close_read_rx.changed() => {
+                        if res.is_err() || *close_read_rx.borrow() {
                             break;
                         }
                         continue;
@@ -123,7 +148,7 @@ impl CdpConnection {
                                     map.retain(|_, (sid, _)| sid.as_deref() != Some(detached_sid));
                                 }
                             }
-                            let _ = event_tx_clone.send(CdpEvent {
+                            let _ = event_tx_read.send(CdpEvent {
                                 session_id,
                                 method: method.to_string(),
                                 params,
@@ -134,14 +159,9 @@ impl CdpConnection {
                     _ => {}
                 }
             }
-            // Socket closed: mark closed, fail all in-flight callers, and notify waiters
-            closed_recv.store(true, Ordering::SeqCst);
-            let _ = event_tx_clone.send(CdpEvent {
-                session_id: None,
-                method: "_internal.wsClosed".to_string(),
-                params: Value::Null,
-            });
-            pending_recv.lock().await.clear();
+            // Socket closed: mark closed, wake writer task so TCP handle drops immediately (no CLOSE_WAIT),
+            // broadcast `_internal.wsClosed`, and fail all in-flight RPC callers.
+            mark_closed(&closed_recv, &close_tx_read, &event_tx_read, &pending_recv).await;
         });
 
         Ok(Arc::new(Self {
@@ -161,8 +181,15 @@ impl CdpConnection {
 
     /// Immediately closes the underlying CDP WebSocket so Chromium cleans up sessions/Fetch on this connection.
     pub fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
+        let was_open = !self.closed.swap(true, Ordering::SeqCst);
         let _ = self.close_tx.send(true);
+        if was_open {
+            let _ = self.event_tx.send(CdpEvent {
+                session_id: None,
+                method: "_internal.wsClosed".to_string(),
+                params: Value::Null,
+            });
+        }
     }
 
     pub async fn call_raw(
@@ -259,6 +286,12 @@ impl CdpConnection {
     }
 }
 
+impl Drop for CdpConnection {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// Lightweight per-target flattened session handle multiplexed over the single browser `CdpConnection`.
 pub struct CdpSession {
     conn: Arc<CdpConnection>,
@@ -277,13 +310,27 @@ enum SessionFilter {
 /// Event stream filtered strictly to one flattened `sessionId` or popups opened by a parent target.
 pub struct SessionEventRx {
     rx: broadcast::Receiver<CdpEvent>,
+    closed: Arc<AtomicBool>,
+    close_rx: watch::Receiver<bool>,
     filter: SessionFilter,
 }
 
 impl SessionEventRx {
     pub async fn recv(&mut self) -> Result<(String, Value), broadcast::error::RecvError> {
         loop {
-            match self.rx.recv().await {
+            if self.closed.load(Ordering::SeqCst) || *self.close_rx.borrow() {
+                return Err(broadcast::error::RecvError::Closed);
+            }
+            let ev_res = tokio::select! {
+                res = self.close_rx.changed() => {
+                    if res.is_err() || *self.close_rx.borrow() {
+                        return Err(broadcast::error::RecvError::Closed);
+                    }
+                    continue;
+                }
+                msg = self.rx.recv() => msg,
+            };
+            match ev_res {
                 Ok(ev) => {
                     if ev.method == "_internal.wsClosed" {
                         return Err(broadcast::error::RecvError::Closed);
@@ -361,6 +408,8 @@ impl CdpSession {
     pub fn subscribe(&self) -> SessionEventRx {
         SessionEventRx {
             rx: self.conn.subscribe(),
+            closed: Arc::clone(&self.conn.closed),
+            close_rx: self.conn.close_tx.subscribe(),
             filter: SessionFilter::Session(self.session_id.clone()),
         }
     }
@@ -373,6 +422,8 @@ impl CdpSession {
     ) -> SessionEventRx {
         SessionEventRx {
             rx: self.conn.subscribe(),
+            closed: Arc::clone(&self.conn.closed),
+            close_rx: self.conn.close_tx.subscribe(),
             filter: SessionFilter::Popups {
                 opener_target_id,
                 parent_context_id,
@@ -422,5 +473,85 @@ impl CdpSession {
                     timeout_ms
                 )))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
+
+    #[tokio::test]
+    async fn peer_close_wakes_writer_drops_tcp_and_fails_late_subscribe() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (server_done_tx, server_done_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            // Receive one CDP request, then abruptly close WebSocket + TCP (simulating Chrome crash)
+            let _ = ws.next().await;
+            let _ = ws.close(None).await;
+            drop(ws);
+            let _ = server_done_tx.send(());
+        });
+
+        let conn = CdpConnection::connect(&format!("ws://{}", addr)).await.unwrap();
+        let session = conn.session("S1".to_string());
+
+        // In-flight RPC must fail promptly (well under 60s CALL_TIMEOUT) when peer dies
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            conn.call("Browser.getVersion", json!({})),
+        )
+        .await
+        .expect("in-flight RPC must not hang for CALL_TIMEOUT")
+        .unwrap_err();
+        assert!(matches!(err, DriverError::Connection(_)));
+
+        server_done_rx.await.unwrap();
+        server.await.unwrap();
+
+        // Writer task must have been woken via `close_tx.send(true)` (no CLOSE_WAIT)
+        assert!(!conn.is_open());
+        assert!(*conn.close_tx.borrow(), "close_tx must signal true after reader EOF");
+
+        // Subscribing AFTER socket closed must fail immediately instead of waiting full timeout_ms
+        let mut late_rx = session.subscribe();
+        let res = tokio::time::timeout(
+            Duration::from_millis(250),
+            CdpSession::wait_until(&mut late_rx, 10_000, |_, _| true),
+        )
+        .await
+        .expect("wait_until on closed connection must return immediately");
+        assert!(matches!(res, Err(DriverError::Connection(_))));
+    }
+
+    #[tokio::test]
+    async fn drop_without_close_closes_ws_cleanly_without_spin() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            // Wait for client's Close frame / EOF triggered by CdpConnection::drop
+            loop {
+                match ws.next().await {
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        });
+
+        let conn = CdpConnection::connect(&format!("ws://{}", addr)).await.unwrap();
+        drop(conn); // Intentionally omit `.close()`
+
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("Drop must close WebSocket and wake tasks promptly")
+            .unwrap();
     }
 }
