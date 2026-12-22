@@ -2,6 +2,21 @@
 
 All notable changes to `best-driver` are documented in this file.
 
+## [0.5.4] - 2026-12-22
+
+### Added
+- **Shared Persistent Profiles Across Threads & Processes (`start(..., reuse_existing=True)`)** (`src/browser.rs`, `src/lib.rs`, `python/best_driver/__init__.pyi`):
+  - Coordinates launch, attach, and shutdown across concurrent Python threads and independent OS processes sharing one `user_data_dir` using pure-Rust OS advisory file locks (`LockFileEx` on Windows, `flock` on Linux/macOS — zero external crates).
+  - First caller launches Chromium while holding `<user_data_dir>/.best_driver.lock`; subsequent callers probe live `DevToolsActivePort` and attach cleanly without `SingletonLock` collisions.
+  - Tracks active clients via OS shared locks (`<user_data_dir>/.best_driver.users`): exiting one thread/process (or even hard-killing it via `SIGKILL`/`TerminateProcess` or dropping via GC) never kills Chromium while another client remains attached; only the last remaining client (unless `keep_open=True`) sends graceful `Browser.close` and waits for both the CDP port and Chromium PID (`<user_data_dir>/.best_driver.pid`) to exit before releasing the lock.
+  - On Windows, attached clients passing `hide_window=True` also attach a `CloakWatcher` to the shared Chromium PID so newly opened windows remain cloaked even after the original launcher exits.
+- **Independent OS Windows on One Live Profile (`new_tab(..., new_window=True, width=..., height=...)` & `get(..., new_window=True)`)**:
+  - Exposed CDP `Target.createTarget` `newWindow`, `width`, and `height` across both `Browser` and `BrowserContext` so multiple concurrent tasks on the same logged-in account can run in separate OS windows (`visibilityState === "visible"`, shared live cookies/`localStorage`, tileable via `set_window_bounds()`).
+- **Production Deep-Dive Guide (`docs/GUIDE.md`) & Updated `v0.5.4` Banner (`docs/assets/banner.jpg`)**:
+  - Renamed and expanded `docs/GUIDE_ADBLOCK_AND_POOL.md` → `docs/GUIDE.md` covering Native Rust Adblock, `BrowserPool`/`run_parallel`, Shared Live Profiles + Multi-Window tasks, `hide_window=True` + `isolated=True`, `http_tls` hybrid handoff, Closed Shadow DOM / OOPIF `FrameLocator` / Actionability, and Production Ops (`start_tracing()`, HAR, `cleanup()`).
+- **Adversarial Shared-Profile E2E Test Suite (`tests/test_concurrency.py`)**:
+  - Added 5 new suites verifying 3-thread and 2-process (`spawn`) races on one `user_data_dir`, hard-kill crash survival (`proc.kill()`), stale `DevToolsActivePort` recovery, GC drop without `stop()`, dual `adblock=True`, `keep_open=True` handoff, and 6-thread churn across shutdown boundaries.
+
 ## [0.5.3] - 2026-12-21
 
 ### Added

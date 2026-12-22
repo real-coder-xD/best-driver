@@ -77,6 +77,295 @@ async fn fetch_browser_ws_url(port: u16) -> Option<String> {
     fetch_browser_ws_url_host("127.0.0.1", port).await
 }
 
+/// Checks whether a Chromium instance is actively serving CDP on loopback `port`.
+pub async fn probe_cdp_port(port: u16) -> Option<String> {
+    fetch_browser_ws_url(port).await
+}
+
+/// Cross-platform OS advisory file locks (Windows `LockFileEx`, Unix `flock`) used to coordinate
+/// `start(..., user_data_dir=..., reuse_existing=True)` across threads and OS processes with zero crates.
+pub mod profile_lock {
+    use std::fs::{File, OpenOptions};
+    use std::path::{Path, PathBuf};
+
+    #[cfg(target_os = "windows")]
+    #[allow(clippy::upper_case_acronyms)]
+    mod imp {
+        use std::ffi::c_void;
+        use std::fs::File;
+        use std::os::windows::io::AsRawHandle;
+
+        const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+        const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+
+        #[repr(C)]
+        struct OVERLAPPED {
+            internal: usize,
+            internal_high: usize,
+            offset: u32,
+            offset_high: u32,
+            h_event: *mut c_void,
+        }
+
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LockFileEx(
+                h_file: *mut c_void,
+                dw_flags: u32,
+                dw_reserved: u32,
+                n_number_of_bytes_to_lock_low: u32,
+                n_number_of_bytes_to_lock_high: u32,
+                lp_overlapped: *mut OVERLAPPED,
+            ) -> i32;
+            fn UnlockFileEx(
+                h_file: *mut c_void,
+                dw_reserved: u32,
+                n_number_of_bytes_to_unlock_low: u32,
+                n_number_of_bytes_to_unlock_high: u32,
+                lp_overlapped: *mut OVERLAPPED,
+            ) -> i32;
+            fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
+            fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+            fn CloseHandle(h_object: *mut c_void) -> i32;
+        }
+
+        pub fn is_pid_alive(pid: u32) -> bool {
+            if pid == 0 {
+                return false;
+            }
+            unsafe {
+                let h = OpenProcess(SYNCHRONIZE, 0, pid);
+                if h.is_null() {
+                    return false;
+                }
+                let alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+                let _ = CloseHandle(h);
+                alive
+            }
+        }
+
+        fn zero_overlapped() -> OVERLAPPED {
+            OVERLAPPED {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: std::ptr::null_mut(),
+            }
+        }
+
+        pub fn lock_exclusive(file: &File) -> std::io::Result<()> {
+            let mut ov = zero_overlapped();
+            let ok = unsafe {
+                LockFileEx(file.as_raw_handle(), LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &mut ov)
+            };
+            if ok == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+
+        pub fn try_lock_exclusive(file: &File) -> std::io::Result<bool> {
+            let mut ov = zero_overlapped();
+            let ok = unsafe {
+                LockFileEx(
+                    file.as_raw_handle(),
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0,
+                    1,
+                    0,
+                    &mut ov,
+                )
+            };
+            if ok != 0 {
+                Ok(true)
+            } else {
+                let err = std::io::Error::last_os_error();
+                // ERROR_LOCK_VIOLATION (33) or ERROR_IO_PENDING (997)
+                if matches!(err.raw_os_error(), Some(33) | Some(997)) {
+                    Ok(false)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+
+        pub fn lock_shared(file: &File) -> std::io::Result<()> {
+            let mut ov = zero_overlapped();
+            let ok = unsafe { LockFileEx(file.as_raw_handle(), 0, 0, 1, 0, &mut ov) };
+            if ok == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+
+        pub fn unlock(file: &File) {
+            let mut ov = zero_overlapped();
+            unsafe {
+                let _ = UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut ov);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    mod imp {
+        use std::fs::File;
+        use std::os::unix::io::AsRawFd;
+
+        const LOCK_SH: i32 = 1;
+        const LOCK_EX: i32 = 2;
+        const LOCK_NB: i32 = 4;
+        const LOCK_UN: i32 = 8;
+
+        extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+
+        pub fn is_pid_alive(pid: u32) -> bool {
+            if pid == 0 || pid > i32::MAX as u32 {
+                return false;
+            }
+            let rc = unsafe { kill(pid as i32, 0) };
+            if rc == 0 {
+                return true;
+            }
+            std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
+        }
+
+        fn call_flock(fd: i32, op: i32) -> std::io::Result<()> {
+            loop {
+                let rc = unsafe { flock(fd, op) };
+                if rc == 0 {
+                    return Ok(());
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+
+        pub fn lock_exclusive(file: &File) -> std::io::Result<()> {
+            call_flock(file.as_raw_fd(), LOCK_EX)
+        }
+
+        pub fn try_lock_exclusive(file: &File) -> std::io::Result<bool> {
+            match call_flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
+                Err(e) => Err(e),
+            }
+        }
+
+        pub fn lock_shared(file: &File) -> std::io::Result<()> {
+            call_flock(file.as_raw_fd(), LOCK_SH)
+        }
+
+        pub fn unlock(file: &File) {
+            let _ = unsafe { flock(file.as_raw_fd(), LOCK_UN) };
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", unix)))]
+    mod imp {
+        use std::fs::File;
+        pub fn lock_exclusive(_file: &File) -> std::io::Result<()> { Ok(()) }
+        pub fn try_lock_exclusive(_file: &File) -> std::io::Result<bool> { Ok(true) }
+        pub fn lock_shared(_file: &File) -> std::io::Result<()> { Ok(()) }
+        pub fn unlock(_file: &File) {}
+        pub fn is_pid_alive(_pid: u32) -> bool { false }
+    }
+
+    pub struct FileLockGuard {
+        file: File,
+    }
+
+    impl Drop for FileLockGuard {
+        fn drop(&mut self) {
+            imp::unlock(&self.file);
+        }
+    }
+
+    fn open_lock_file(path: &Path) -> std::io::Result<File> {
+        OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)
+    }
+
+    /// Acquires an exclusive OS lock on `<data_dir>/.best_driver.lock` to serialize launch/attach/shutdown.
+    pub fn acquire_init_lock(data_dir: &Path) -> std::io::Result<FileLockGuard> {
+        std::fs::create_dir_all(data_dir)?;
+        let file = open_lock_file(&data_dir.join(".best_driver.lock"))?;
+        imp::lock_exclusive(&file)?;
+        Ok(FileLockGuard { file })
+    }
+
+    /// Shared OS-level lease held by every client sharing a persistent `user_data_dir`.
+    /// When the handle is released (including on crash/`kill -9`), the kernel releases `LOCK_SH`,
+    /// allowing the last remaining client to detect it is alone via `try_lock_exclusive()`.
+    pub struct SharedProfileLease {
+        data_dir: PathBuf,
+        user_lock: Option<FileLockGuard>,
+    }
+
+    impl SharedProfileLease {
+        pub fn acquire(data_dir: &Path) -> std::io::Result<Self> {
+            std::fs::create_dir_all(data_dir)?;
+            let file = open_lock_file(&data_dir.join(".best_driver.users"))?;
+            imp::lock_shared(&file)?;
+            Ok(Self {
+                data_dir: data_dir.to_path_buf(),
+                user_lock: Some(FileLockGuard { file }),
+            })
+        }
+
+        pub fn data_dir(&self) -> &Path {
+            &self.data_dir
+        }
+
+        /// Releases this client's shared lock and returns `true` iff no other client currently
+        /// holds a shared lease on the same profile directory.
+        pub fn release_and_check_is_last(&mut self) -> bool {
+            // Release & close our shared lock handle first
+            self.user_lock.take();
+            let users_path = self.data_dir.join(".best_driver.users");
+            match open_lock_file(&users_path) {
+                Ok(probe) => match imp::try_lock_exclusive(&probe) {
+                    Ok(true) => {
+                        imp::unlock(&probe);
+                        true
+                    }
+                    Ok(false) => false,
+                    Err(_) => false,
+                },
+                Err(_) => true,
+            }
+        }
+    }
+
+    pub fn write_shared_pid(data_dir: &Path, pid: u32) {
+        let _ = std::fs::write(data_dir.join(".best_driver.pid"), pid.to_string());
+    }
+
+    pub fn read_shared_pid(data_dir: &Path) -> Option<u32> {
+        std::fs::read_to_string(data_dir.join(".best_driver.pid"))
+            .ok()?
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&p| p > 0)
+    }
+
+    pub fn is_pid_alive(pid: u32) -> bool {
+        imp::is_pid_alive(pid)
+    }
+}
+
 /// Parses a port number, `host:port`, or `http://host:port` endpoint into `(host, port)`.
 pub fn parse_cdp_host_port(endpoint: &str) -> Option<(String, u16)> {
     let s = endpoint.trim();
@@ -312,7 +601,7 @@ fn merge_browser_args(mut base: Vec<String>, extras: Option<Vec<String>>) -> Vec
 
 #[cfg(target_os = "windows")]
 #[allow(clippy::upper_case_acronyms)]
-mod win32_cloak {
+pub(crate) mod win32_cloak {
     use std::collections::HashSet;
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -921,10 +1210,10 @@ enum ManagedChild {
 }
 
 impl ManagedChild {
-    #[cfg(target_os = "windows")]
     fn id(&self) -> u32 {
         match self {
             Self::Std(c) => c.id(),
+            #[cfg(target_os = "windows")]
             Self::Win32 { pid, .. } => *pid,
         }
     }
@@ -1112,7 +1401,7 @@ impl BrowserProcess {
 
     /// Parses `<user_data_dir>/DevToolsActivePort` written atomically by Chromium when launched with
     /// `--remote-debugging-port=0` (line 1 = bound port, line 2 = `/devtools/browser/<uuid>`).
-    fn read_devtools_active_port(data_dir: &std::path::Path) -> Option<(u16, String)> {
+    pub fn read_devtools_active_port(data_dir: &std::path::Path) -> Option<(u16, String)> {
         let content = std::fs::read_to_string(data_dir.join("DevToolsActivePort")).ok()?;
         let mut lines = content.lines().map(str::trim).filter(|l| !l.is_empty());
         let port: u16 = lines.next()?.parse().ok()?;
@@ -1124,6 +1413,17 @@ impl BrowserProcess {
             return None;
         }
         Some((port, format!("ws://127.0.0.1:{}{}", port, ws_path)))
+    }
+
+    /// Probes whether an existing Chromium instance on `data_dir` is actively serving CDP.
+    pub async fn probe_existing_cdp(data_dir: &std::path::Path) -> Option<(u16, String)> {
+        let (port, _) = Self::read_devtools_active_port(data_dir)?;
+        let live_ws = fetch_browser_ws_url(port).await?;
+        Some((port, live_ws))
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1574,5 +1874,21 @@ mod tests {
         assert_eq!(parse_cdp_host_port("http://localhost:9333/json/version"), Some(("localhost".to_string(), 9333)));
         assert_eq!(parse_cdp_host_port("127.0.0.1:9444"), Some(("127.0.0.1".to_string(), 9444)));
         assert_eq!(parse_cdp_host_port("not-valid"), None);
+    }
+
+    #[test]
+    fn profile_lock_shared_lease_tracks_last_holder() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+
+        let _init = profile_lock::acquire_init_lock(dir).expect("init lock");
+        let mut lease1 = profile_lock::SharedProfileLease::acquire(dir).expect("lease1");
+        let mut lease2 = profile_lock::SharedProfileLease::acquire(dir).expect("lease2");
+        drop(_init);
+
+        // Dropping lease1 while lease2 is still held must report NOT last
+        assert!(!lease1.release_and_check_is_last());
+        // Dropping lease2 when no other holder remains must report IS last
+        assert!(lease2.release_and_check_is_last());
     }
 }

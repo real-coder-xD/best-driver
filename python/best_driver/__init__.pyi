@@ -1825,8 +1825,14 @@ class BrowserContext:
         """Return the primary active tab in this context (creating one if none exist)."""
         ...
 
-    async def new_tab(self, url: str = "about:blank") -> Tab:
-        """Open a new isolated tab inside this `BrowserContext`."""
+    async def new_tab(
+        self,
+        url: str = "about:blank",
+        new_window: bool = False,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+    ) -> Tab:
+        """Open a new isolated tab (or separate window when `new_window=True`) inside this `BrowserContext`."""
         ...
 
     async def tabs(self) -> list[Tab]:
@@ -1838,8 +1844,9 @@ class BrowserContext:
         url: str,
         new_tab: bool = False,
         wait_until: WaitUntil = "load",
+        new_window: bool = False,
     ) -> Tab:
-        """Navigate a tab in this context to `url`."""
+        """Navigate a tab (or a new tab/window) in this context to `url`."""
         ...
 
     async def close(self) -> None:
@@ -1889,8 +1896,14 @@ class Browser:
         """Return the primary active tab (creating one if none exist)."""
         ...
 
-    async def new_tab(self, url: str = "about:blank") -> Tab:
-        """Open a new tab via `Target.createTarget` with evasion armed before navigation."""
+    async def new_tab(
+        self,
+        url: str = "about:blank",
+        new_window: bool = False,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+    ) -> Tab:
+        """Open a new tab (or a separate OS browser window sharing this live profile when `new_window=True`) via `Target.createTarget` with evasion armed before navigation."""
         ...
 
     async def tabs(self) -> list[Tab]:
@@ -1902,8 +1915,9 @@ class Browser:
         url: str,
         new_tab: bool = False,
         wait_until: WaitUntil = "load",
+        new_window: bool = False,
     ) -> Tab:
-        """Navigate the main tab (or a new tab when `new_tab=True`) to `url`."""
+        """Navigate the main tab (or a new tab/window when `new_tab=True` or `new_window=True`) to `url`."""
         ...
 
     @property
@@ -1966,6 +1980,7 @@ async def start(
     stealth: StealthMode = "standard",
     adblock: Optional[AdblockOption] = None,
     hide_window: bool = False,
+    reuse_existing: bool = False,
 ) -> Browser:
     """Launch Chromium over a single flattened browser-level CDP WebSocket.
 
@@ -1980,6 +1995,7 @@ async def start(
         stealth: Stealth profile — `"standard"` (zero-lie lazy prototype stealth + OS-consistent WebGL fallback), `"minimal"` (pure C++ flags + zero injected JS, Patchright-grade), `"aggressive"` (adds Canvas/Audio micro-noise), or `"off"`.
         adblock: Native Rust adblock configuration (`True`, `AdblockEngine`, config dict, filter file path, or rule list).
         hide_window: Windows-only Win32 stealth cloak for headful Chromium (`headless=False`): hides the OS window from screen, Taskbar, and Alt-Tab (`WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`, alpha=0, `HWND_BOTTOM`, `--disable-features=CalculateNativeWinOcclusion`) while preserving real GPU rendering, `document.visibilityState == "visible"`, full rAF cadence, extensions/DRM, and screenshots. No-op when `headless=True` or on non-Windows OSes.
+        reuse_existing: When `user_data_dir` is set, serialize launch/attach via OS file locks (`LockFileEx`/`flock`): if a Chromium instance is already running on that profile, attach to it instead of colliding with `SingletonLock`. Each attached client holds an OS shared lease so exiting one thread/process never kills Chromium while another client is still active; only the last remaining client (unless `keep_open=True`) closes Chromium cleanly. Combine with `browser.new_tab(url, new_window=True)` to run multiple independent windows against one live logged-in account.
     """
     ...
 

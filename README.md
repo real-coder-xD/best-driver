@@ -611,7 +611,7 @@ Run high-concurrency scraping or multi-session automation without hand-rolling `
 - **Shared native Rust `AdblockEngine`:** custom rules, filter lists, or `.dat` snapshots are compiled once at pool startup and shared lock-free across all browsers and contexts.
 - **Auto-recovery & zero leaks:** automatically restarts crashed Chromium slots (`restart_on_crash=True`), supports per-job `timeout` and `retries`, and disposes every tab/context cleanly even on exceptions or early loop breaks.
 
-> Full deep-dive guide for Native Rust Adblock + `BrowserPool` / `run_parallel` / Concurrency: [`docs/GUIDE_ADBLOCK_AND_POOL.md`](docs/GUIDE_ADBLOCK_AND_POOL.md).
+> Full deep-dive guide for Native Rust Adblock, `BrowserPool` / `run_parallel`, `hide_window=True`, and Shared Profiles (`reuse_existing=True`): [`docs/GUIDE.md`](docs/GUIDE.md).
 
 ### 1. One-Liner (`run_parallel`)
 
@@ -779,6 +779,33 @@ report = best_driver.cleanup(
     dry_run=False,           # Set True to preview without deleting
 )
 print(report["removed_dirs"], report["freed_bytes"], report["skipped_in_use"])
+```
+
+### Shared Live Profile & Separate OS Windows (`reuse_existing=True` + `new_window=True`)
+
+When multiple threads or independent Python scripts need to run concurrent tasks on the **same logged-in account** (e.g. one worker monitoring a feed while another replies), pass `reuse_existing=True` with a persistent `user_data_dir` and open each task in its own OS window via `new_tab(..., new_window=True)`:
+
+- Native OS advisory locks (`LockFileEx` on Windows, `flock` on Linux/macOS) serialize launch/attach so concurrent callers attach to **one** Chromium process with zero `SingletonLock` collisions.
+- Every active client holds a shared OS lease — exiting the first script never kills Chromium while another worker is still attached; only the **last** remaining client closes Chromium cleanly (unless `keep_open=True`).
+- *(Use separate `user_data_dirs` or isolated `BrowserContext`s for different accounts — never share one profile across two distinct accounts.)*
+
+```python
+import asyncio
+import best_driver
+
+
+async def worker_on_shared_account(url: str) -> str:
+    async with await best_driver.start(
+        user_data_dir="./profiles/account_a",
+        reuse_existing=True,   # first script launches Chrome; other scripts attach cleanly
+        hide_window=True,      # or headless=False to keep each OS window visible side-by-side
+    ) as browser:
+        # Independent OS window sharing live cookies/session (`visibilityState == "visible"`)
+        tab = await browser.new_tab(url, new_window=True, width=1000, height=700)
+        try:
+            return await tab.title()
+        finally:
+            await tab.close()  # closes only this worker's window
 ```
 
 ### Authenticated HTTP and SOCKS5 Proxies
@@ -1048,10 +1075,11 @@ async def start(
     stealth: StealthMode = "standard",
     adblock: Optional[AdblockOption] = None,
     hide_window: bool = False,
+    reuse_existing: bool = False,
 ) -> Browser
 ```
 
-Launches Chromium with `--remote-debugging-port=0` (kernel-atomic port allocation via `DevToolsActivePort` for zero port races across parallel threads/processes), connects a single browser-level CDP WebSocket, strips `HeadlessChrome` UA/Client Hints if running headless, and arms `Target.setAutoAttach` for popups and OOPIFs. Pass `hide_window=True` (with `headless=False`, Windows-only) to run genuine headful Chromium invisibly via native Rust Win32 layered cloaking (`WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`, alpha=0, `HWND_BOTTOM`, `--disable-features=CalculateNativeWinOcclusion`) — zero Taskbar/Alt-Tab entry, zero focus stealing, full GPU/rAF rendering, `document.visibilityState == "visible"`, extensions/DRM, and screenshots. Pass `adblock=True`, an `AdblockEngine`, a config `dict`, a filter list / `.dat` file `Path`, or a list of ABP/uBO rules to enable native Rust adblocking across all tabs and popups. By default `start_url=None` skips appending `about:blank` (so Chromium opens its native New Tab page, respects persistent profile restore, and avoids duplicate blank tabs when URLs or `--no-startup-window` are passed); pass `start_url="about:blank"` or `start_url="https://..."` to open a specific page on launch. `stealth` selects `"standard"` (zero-lie lazy prototype stealth + OS-consistent WebGL software fallback), `"minimal"` (zero injected JS, pure C++ flags + CDP), `"aggressive"` (adds Canvas/Audio micro-noise), or `"off"`. Set `keep_open=True` to leave Chromium running independently after `stop()`, `async with`, or Python exit.
+Launches Chromium with `--remote-debugging-port=0` (kernel-atomic port allocation via `DevToolsActivePort` for zero port races across parallel threads/processes), connects a single browser-level CDP WebSocket, strips `HeadlessChrome` UA/Client Hints if running headless, and arms `Target.setAutoAttach` for popups and OOPIFs. Pass `reuse_existing=True` alongside a persistent `user_data_dir` so multiple threads or processes can safely share one live Chromium profile via OS file locks (`LockFileEx`/`flock`) without `SingletonLock` collisions or premature shutdown — only the last remaining client closes Chromium (unless `keep_open=True`), and each worker can open its own OS window via `await browser.new_tab(url, new_window=True)`. Pass `hide_window=True` (with `headless=False`, Windows-only) to run genuine headful Chromium invisibly via native Rust Win32 layered cloaking (`WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`, alpha=0, `HWND_BOTTOM`, `--disable-features=CalculateNativeWinOcclusion`) — zero Taskbar/Alt-Tab entry, zero focus stealing, full GPU/rAF rendering, `document.visibilityState == "visible"`, extensions/DRM, and screenshots. Pass `adblock=True`, an `AdblockEngine`, a config `dict`, a filter list / `.dat` file `Path`, or a list of ABP/uBO rules to enable native Rust adblocking across all tabs and popups. By default `start_url=None` skips appending `about:blank` (so Chromium opens its native New Tab page, respects persistent profile restore, and avoids duplicate blank tabs when URLs or `--no-startup-window` are passed); pass `start_url="about:blank"` or `start_url="https://..."` to open a specific page on launch. `stealth` selects `"standard"` (zero-lie lazy prototype stealth + OS-consistent WebGL software fallback), `"minimal"` (zero injected JS, pure C++ flags + CDP), `"aggressive"` (adds Canvas/Audio micro-noise), or `"off"`. Set `keep_open=True` to leave Chromium running independently after `stop()`, `async with`, or Python exit.
 
 #### `best_driver.connect(...)`
 
@@ -1111,9 +1139,9 @@ Safely removes stale `best_driver_profile_*` temporary directories (and optional
 | `detach()` | `() -> None` | Detaches Chromium from `stop()` / `Drop` cleanup so the window stays open after Python exits. |
 | `wait_until_closed()` | `async (poll_ms: int = 250) -> None` | Awaits until the Chromium window is closed or the CDP WebSocket disconnects. |
 | `main_tab()` | `async () -> Tab` | Returns the primary active page tab (creating one if none exist). |
-| `new_tab()` | `async (url: str = "about:blank") -> Tab` | Opens a new tab via `Target.createTarget` with evasion armed before navigation. |
+| `new_tab()` | `async (url="about:blank", new_window=False, width=None, height=None) -> Tab` | Opens a new tab (or a separate OS window sharing the live profile when `new_window=True`) via `Target.createTarget` with evasion armed before navigation. |
 | `tabs()` | `async () -> list[Tab]` | Lists all open `page` targets via `Target.getTargets`. |
-| `get()` | `async (url: str, new_tab: bool = False, wait_until: WaitUntil = "load") -> Tab` | Navigates the main tab (or a new tab if `new_tab=True`) to `url`. |
+| `get()` | `async (url, new_tab=False, wait_until="load", new_window=False) -> Tab` | Navigates the main tab (or a new tab/window when `new_tab=True` or `new_window=True`) to `url`. |
 | `new_context()` | `async (proxy=None, ..., viewport=None, locale=None, timezone=None, extra_headers=None, adblock=None) -> BrowserContext` | Creates an isolated incognito context with separate cookies, storage, proxy, adblock override, and emulation overrides. |
 | `stop()` | `async () -> None` | Sends graceful `Browser.close` (up to 1.5s wait), then kills and reaps the child process (or disconnects cleanly when detached). |
 | Context manager | `async with await best_driver.start() as browser:` | Automatically calls `await browser.stop()` on block exit. |

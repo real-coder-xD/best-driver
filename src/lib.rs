@@ -17,7 +17,7 @@ mod locator;
 mod tab;
 
 use adblock::{AdblockAction, AdblockConfig, AdblockEngine, AdblockStats};
-use browser::{build_headless_ua_override, resolve_cdp_ws_url, BrowserProcess};
+use browser::{build_headless_ua_override, probe_cdp_port, profile_lock, resolve_cdp_ws_url, BrowserProcess};
 use cdp::{CdpConnection, SessionEventRx};
 use error::{DriverError, DriverResult};
 use tab::{Tab, EVASION_JS, EVASION_NOISE_JS};
@@ -363,6 +363,9 @@ pub struct BrowserCore {
     auto_attach_task: Mutex<Option<JoinHandle<()>>>,
     detached: Arc<AtomicBool>,
     closed: AtomicBool,
+    profile_lease: std::sync::Mutex<Option<profile_lock::SharedProfileLease>>,
+    #[cfg(target_os = "windows")]
+    attached_cloak: std::sync::Mutex<Option<browser::win32_cloak::CloakWatcher>>,
     port: u16,
     user_data_dir: String,
     ws_url: String,
@@ -371,6 +374,20 @@ pub struct BrowserCore {
 impl Drop for BrowserCore {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::SeqCst);
+        #[cfg(target_os = "windows")]
+        if let Ok(mut g) = self.attached_cloak.lock() {
+            if let Some(w) = g.take() {
+                w.stop();
+            }
+        }
+        if let Ok(mut g) = self.profile_lease.lock() {
+            if let Some(mut lease) = g.take() {
+                if !lease.release_and_check_is_last() {
+                    // Another thread/process still shares this Chromium instance — never kill it on drop.
+                    self.detached.store(true, Ordering::SeqCst);
+                }
+            }
+        }
         if let Ok(mut g) = self.auto_attach_task.try_lock() {
             if let Some(h) = g.take() {
                 h.abort();
@@ -427,6 +444,7 @@ impl BrowserCore {
         stealth: StealthMode,
         adblock: Option<AdblockConfig>,
         hide_window: bool,
+        reuse_existing: bool,
     ) -> DriverResult<Self> {
         let mut args = extra_args.unwrap_or_default();
         let raw_proxy = proxy.clone();
@@ -446,6 +464,129 @@ impl BrowserCore {
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("about:blank"))
             .map(str::to_string);
+
+        // Shared persistent profile path: serialize launch/attach via OS file locks so multiple
+        // threads or processes calling `start(user_data_dir=..., reuse_existing=True)` attach cleanly
+        // to one Chromium instance without `SingletonLock` collisions or premature kills.
+        if reuse_existing {
+            if let Some(ref dir_str) = user_data_dir {
+                let dir_path = std::path::PathBuf::from(dir_str);
+                let dir_for_lock = dir_path.clone();
+                let _init_lock = tokio::task::spawn_blocking(move || {
+                    profile_lock::acquire_init_lock(&dir_for_lock)
+                })
+                .await
+                .map_err(|e| DriverError::Io(format!("Lỗi chờ profile lock: {}", e)))?
+                .map_err(|e| DriverError::Io(format!("Không thể khóa user_data_dir: {}", e)))?;
+
+                if let Some((port, ws_url)) = BrowserProcess::probe_existing_cdp(&dir_path).await {
+                    let dir_for_lease = dir_path.clone();
+                    let lease = tokio::task::spawn_blocking(move || {
+                        profile_lock::SharedProfileLease::acquire(&dir_for_lease)
+                    })
+                    .await
+                    .map_err(|e| DriverError::Io(format!("Lỗi tạo profile lease: {}", e)))?
+                    .map_err(|e| DriverError::Io(format!("Không thể tạo profile lease: {}", e)))?;
+
+                    #[cfg(target_os = "windows")]
+                    let attached_cloak = if hide_window && !headless {
+                        profile_lock::read_shared_pid(&dir_path).map(|pid| {
+                            browser::win32_cloak::CloakWatcher::spawn(
+                                pid,
+                                false,
+                                browser::win32_cloak::capture_foreground_hwnd(),
+                            )
+                        })
+                    } else {
+                        None
+                    };
+
+                    return Self::from_parts(
+                        None,
+                        port,
+                        dir_path.to_string_lossy().to_string(),
+                        ws_url,
+                        raw_proxy,
+                        proxy_auth,
+                        detached,
+                        stealth,
+                        adblock,
+                        Some(lease),
+                        #[cfg(target_os = "windows")]
+                        attached_cloak,
+                    )
+                    .await;
+                }
+
+                // No live CDP browser on this profile yet — acquire our shared user lease and launch while holding `_init_lock`.
+                let dir_for_lease = dir_path.clone();
+                let lease = tokio::task::spawn_blocking(move || {
+                    profile_lock::SharedProfileLease::acquire(&dir_for_lease)
+                })
+                .await
+                .map_err(|e| DriverError::Io(format!("Lỗi tạo profile lease: {}", e)))?
+                .map_err(|e| DriverError::Io(format!("Không thể tạo profile lease: {}", e)))?;
+
+                let proc = BrowserProcess::launch(
+                    headless,
+                    user_data_dir,
+                    browser_path,
+                    Some(args),
+                    Arc::clone(&detached),
+                    start_url,
+                    hide_window,
+                )
+                .await
+                .map_err(|e| match e {
+                    DriverError::Launch(msg) if msg.contains("thoát sớm") => DriverError::Launch(format!(
+                        "{} (có thể thư mục user_data_dir đang bị một cửa sổ Chrome mở tay không bật remote-debugging khóa)",
+                        msg
+                    )),
+                    other => other,
+                })?;
+
+                profile_lock::write_shared_pid(&proc.user_data_dir, proc.pid());
+
+                let port = proc.port;
+                let ws_url = proc.ws_url.clone();
+                let resolved_dir = proc.user_data_dir.to_string_lossy().to_string();
+
+                let core = Self::from_parts(
+                    Some(proc),
+                    port,
+                    resolved_dir,
+                    ws_url,
+                    raw_proxy,
+                    proxy_auth,
+                    detached,
+                    stealth,
+                    adblock,
+                    Some(lease),
+                    #[cfg(target_os = "windows")]
+                    None,
+                )
+                .await?;
+
+                drop(_init_lock);
+
+                if start_url_wait.is_some() {
+                    if let Ok(tab) = core.main_tab().await {
+                        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                        while tokio::time::Instant::now() < deadline {
+                            if let Ok(u) = tab.current_url().await {
+                                if !u.is_empty() && u != "about:blank" {
+                                    break;
+                                }
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                        }
+                        let _ = tab.wait_for_load("domcontentloaded", 5000).await;
+                    }
+                }
+                return Ok(core);
+            }
+        }
+
         let proc = BrowserProcess::launch(
             headless,
             user_data_dir,
@@ -470,6 +611,9 @@ impl BrowserCore {
             detached,
             stealth,
             adblock,
+            None,
+            #[cfg(target_os = "windows")]
+            None,
         )
         .await?;
 
@@ -502,7 +646,21 @@ impl BrowserCore {
         let proxy_auth = proxy.as_deref().and_then(|p| split_proxy(p).1);
         // Externally launched browsers are always detached so stop()/Drop never kill them
         let detached = Arc::new(AtomicBool::new(true));
-        Self::from_parts(None, port, String::new(), ws_url, raw_proxy, proxy_auth, detached, StealthMode::Standard, adblock).await
+        Self::from_parts(
+            None,
+            port,
+            String::new(),
+            ws_url,
+            raw_proxy,
+            proxy_auth,
+            detached,
+            StealthMode::Standard,
+            adblock,
+            None,
+            #[cfg(target_os = "windows")]
+            None,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -516,6 +674,8 @@ impl BrowserCore {
         detached: Arc<AtomicBool>,
         stealth: StealthMode,
         adblock: Option<AdblockConfig>,
+        profile_lease: Option<profile_lock::SharedProfileLease>,
+        #[cfg(target_os = "windows")] attached_cloak: Option<browser::win32_cloak::CloakWatcher>,
     ) -> DriverResult<Self> {
         // Single browser-level CDP WebSocket shared by all tabs, popups, and OOPIF iframes
         let conn = CdpConnection::connect(&ws_url).await?;
@@ -777,6 +937,9 @@ impl BrowserCore {
             auto_attach_task: Mutex::new(Some(auto_attach_task)),
             detached,
             closed: AtomicBool::new(false),
+            profile_lease: std::sync::Mutex::new(profile_lease),
+            #[cfg(target_os = "windows")]
+            attached_cloak: std::sync::Mutex::new(attached_cloak),
             port,
             user_data_dir,
             ws_url,
@@ -917,6 +1080,7 @@ impl BrowserCore {
         Ok((ctx_id, raw_proxy, ctx_auth))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn new_tab_in_context(
         &self,
         ctx_id: &str,
@@ -924,18 +1088,27 @@ impl BrowserCore {
         proxy: Option<String>,
         proxy_auth: Option<ProxyAuth>,
         opts: &ContextOptions,
+        new_window: bool,
+        width: Option<i64>,
+        height: Option<i64>,
     ) -> DriverResult<Arc<Tab>> {
         self.ensure_open().await?;
         let target_id = {
             self.in_flight_creates.fetch_add(1, Ordering::SeqCst);
             let _guard = InFlightCreateGuard(Arc::clone(&self.in_flight_creates));
-            let res = self
-                .conn
-                .call(
-                    "Target.createTarget",
-                    json!({ "url": "about:blank", "browserContextId": ctx_id }),
-                )
-                .await?;
+            let mut params = json!({ "url": "about:blank", "browserContextId": ctx_id });
+            if let Some(obj) = params.as_object_mut() {
+                if new_window {
+                    obj.insert("newWindow".to_string(), json!(true));
+                }
+                if let Some(w) = width.filter(|&v| v > 0) {
+                    obj.insert("width".to_string(), json!(w));
+                }
+                if let Some(h) = height.filter(|&v| v > 0) {
+                    obj.insert("height".to_string(), json!(h));
+                }
+            }
+            let res = self.conn.call("Target.createTarget", params).await?;
             let tid = res
                 .get("targetId")
                 .and_then(|v| v.as_str())
@@ -1113,20 +1286,35 @@ impl BrowserCore {
     async fn main_tab(&self) -> DriverResult<Arc<Tab>> {
         match self.list_tabs().await?.into_iter().next() {
             Some(t) => Ok(t),
-            None => self.new_tab("about:blank").await,
+            None => self.new_tab("about:blank", false, None, None).await,
         }
     }
 
-    async fn new_tab(&self, url: &str) -> DriverResult<Arc<Tab>> {
+    async fn new_tab(
+        &self,
+        url: &str,
+        new_window: bool,
+        width: Option<i64>,
+        height: Option<i64>,
+    ) -> DriverResult<Arc<Tab>> {
         self.ensure_open().await?;
         // Create blank target via CDP WebSocket so evasion + proxy auth are armed before first navigation
         let target_id = {
             self.in_flight_creates.fetch_add(1, Ordering::SeqCst);
             let _guard = InFlightCreateGuard(Arc::clone(&self.in_flight_creates));
-            let res = self
-                .conn
-                .call("Target.createTarget", json!({ "url": "about:blank" }))
-                .await?;
+            let mut params = json!({ "url": "about:blank" });
+            if let Some(obj) = params.as_object_mut() {
+                if new_window {
+                    obj.insert("newWindow".to_string(), json!(true));
+                }
+                if let Some(w) = width.filter(|&v| v > 0) {
+                    obj.insert("width".to_string(), json!(w));
+                }
+                if let Some(h) = height.filter(|&v| v > 0) {
+                    obj.insert("height".to_string(), json!(h));
+                }
+            }
+            let res = self.conn.call("Target.createTarget", params).await?;
             let tid = res
                 .get("targetId")
                 .and_then(|v| v.as_str())
@@ -1199,6 +1387,64 @@ impl BrowserCore {
         self.api_created_targets.lock().await.clear();
         self.emitted_popups.lock().await.clear();
         self.context_configs.lock().await.clear();
+
+        #[cfg(target_os = "windows")]
+        if let Ok(mut g) = self.attached_cloak.lock() {
+            if let Some(w) = g.take() {
+                w.stop();
+            }
+        }
+
+        // Shared persistent profile (`reuse_existing=True`): coordinate shutdown under the OS init
+        // lock so leaving one thread/process NEVER kills Chromium while another client holds a lease,
+        // while the last remaining client (unless `keep_open`/`detach`) closes Chromium cleanly.
+        let lease_opt = self.profile_lease.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut lease) = lease_opt {
+            let dir_path = lease.data_dir().to_path_buf();
+            let dir_for_lock = dir_path.clone();
+            let _init_lock = tokio::task::spawn_blocking(move || {
+                profile_lock::acquire_init_lock(&dir_for_lock)
+            })
+            .await
+            .ok()
+            .and_then(|r| r.ok());
+
+            let is_last = lease.release_and_check_is_last();
+            if !is_last || self.detached.load(Ordering::SeqCst) {
+                self.detached.store(true, Ordering::SeqCst);
+                self.conn.close();
+                let _ = self.process.lock().await.take();
+                return sids;
+            }
+
+            // We are the last client on this shared profile and `keep_open` is false: close gracefully.
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(1500),
+                self.conn.call("Browser.close", json!({})),
+            )
+            .await;
+            self.conn.close();
+            if let Some(mut proc) = self.process.lock().await.take() {
+                proc.wait_graceful_or_kill_async(std::time::Duration::from_millis(1500))
+                    .await;
+            } else {
+                // Attached client closing as the last user: wait until both the CDP port AND the
+                // recorded Chromium PID have fully exited while holding `_init_lock` so the next
+                // `start()` never collides with a dying Chrome's `SingletonLock`.
+                let shared_pid = profile_lock::read_shared_pid(&dir_path);
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2000);
+                while tokio::time::Instant::now() < deadline {
+                    let port_down = probe_cdp_port(self.port).await.is_none();
+                    let pid_down = shared_pid.map(|p| !profile_lock::is_pid_alive(p)).unwrap_or(true);
+                    if port_down && pid_down {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                let _ = std::fs::remove_file(dir_path.join("DevToolsActivePort"));
+            }
+            return sids;
+        }
 
         if self.detached.load(Ordering::SeqCst) {
             // Detached / keep_open / externally connected: close our CDP WebSocket immediately
@@ -2726,8 +2972,15 @@ impl PyBrowserContext {
         })
     }
 
-    #[pyo3(signature = (url="about:blank".to_string()))]
-    fn new_tab<'py>(&self, py: Python<'py>, url: String) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (url="about:blank".to_string(), new_window=false, width=None, height=None))]
+    fn new_tab<'py>(
+        &self,
+        py: Python<'py>,
+        url: String,
+        new_window: bool,
+        width: Option<i64>,
+        height: Option<i64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let b = Arc::clone(&self.browser);
         let cid = self.context_id.clone();
         let proxy = self.proxy.clone();
@@ -2735,7 +2988,7 @@ impl PyBrowserContext {
         let opts = self.options.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let bw = Some(Arc::downgrade(&b));
-            b.new_tab_in_context(&cid, &url, proxy, auth, &opts)
+            b.new_tab_in_context(&cid, &url, proxy, auth, &opts, new_window, width, height)
                 .await
                 .map(|t| PyTab { inner: t, browser: bw })
                 .map_err(rt)
@@ -2757,7 +3010,7 @@ impl PyBrowserContext {
             match tabs.into_iter().next() {
                 Some(t) => Ok(PyTab { inner: t, browser: bw }),
                 None => b
-                    .new_tab_in_context(&cid, "about:blank", proxy, auth, &opts)
+                    .new_tab_in_context(&cid, "about:blank", proxy, auth, &opts, false, None, None)
                     .await
                     .map(|t| PyTab { inner: t, browser: bw })
                     .map_err(rt),
@@ -2784,13 +3037,14 @@ impl PyBrowserContext {
         })
     }
 
-    #[pyo3(signature = (url, new_tab=false, wait_until="load".to_string()))]
+    #[pyo3(signature = (url, new_tab=false, wait_until="load".to_string(), new_window=false))]
     fn get<'py>(
         &self,
         py: Python<'py>,
         url: String,
         new_tab: bool,
         wait_until: String,
+        new_window: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let b = Arc::clone(&self.browser);
         let cid = self.context_id.clone();
@@ -2799,8 +3053,8 @@ impl PyBrowserContext {
         let opts = self.options.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let bw = Some(Arc::downgrade(&b));
-            let tab = if new_tab {
-                b.new_tab_in_context(&cid, "about:blank", proxy, auth, &opts)
+            let tab = if new_tab || new_window {
+                b.new_tab_in_context(&cid, "about:blank", proxy, auth, &opts, new_window, None, None)
                     .await
                     .map_err(rt)?
             } else {
@@ -2811,7 +3065,7 @@ impl PyBrowserContext {
                 match existing.into_iter().next() {
                     Some(t) => t,
                     None => b
-                        .new_tab_in_context(&cid, "about:blank", proxy, auth, &opts)
+                        .new_tab_in_context(&cid, "about:blank", proxy, auth, &opts, false, None, None)
                         .await
                         .map_err(rt)?,
                 }
@@ -2960,11 +3214,20 @@ impl PyBrowser {
         })
     }
 
-    #[pyo3(signature = (url="about:blank".to_string()))]
-    fn new_tab<'py>(&self, py: Python<'py>, url: String) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (url="about:blank".to_string(), new_window=false, width=None, height=None))]
+    fn new_tab<'py>(
+        &self,
+        py: Python<'py>,
+        url: String,
+        new_window: bool,
+        width: Option<i64>,
+        height: Option<i64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         fut!(py, self.inner, |c| {
             let bw = Some(Arc::downgrade(&c));
-            c.new_tab(&url).await.map(|t| PyTab { inner: t, browser: bw })
+            c.new_tab(&url, new_window, width, height)
+                .await
+                .map(|t| PyTab { inner: t, browser: bw })
         })
     }
 
@@ -2979,18 +3242,19 @@ impl PyBrowser {
         })
     }
 
-    #[pyo3(signature = (url, new_tab=false, wait_until="load".to_string()))]
+    #[pyo3(signature = (url, new_tab=false, wait_until="load".to_string(), new_window=false))]
     fn get<'py>(
         &self,
         py: Python<'py>,
         url: String,
         new_tab: bool,
         wait_until: String,
+        new_window: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         fut!(py, self.inner, |c| async {
             let bw = Some(Arc::downgrade(&c));
-            let tab = if new_tab {
-                c.new_tab("about:blank").await?
+            let tab = if new_tab || new_window {
+                c.new_tab("about:blank", new_window, None, None).await?
             } else {
                 c.main_tab().await?
             };
@@ -3430,7 +3694,7 @@ fn parse_adblock_arg(arg: Option<&Bound<'_, PyAny>>) -> PyResult<Option<AdblockC
 /// Launch a browser over a single flattened browser-level CDP WebSocket.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (headless=false, user_data_dir=None, browser_path=None, extra_args=None, proxy=None, keep_open=false, start_url=None, stealth="standard".to_string(), adblock=None, hide_window=false))]
+#[pyo3(signature = (headless=false, user_data_dir=None, browser_path=None, extra_args=None, proxy=None, keep_open=false, start_url=None, stealth="standard".to_string(), adblock=None, hide_window=false, reuse_existing=false))]
 fn start<'py>(
     py: Python<'py>,
     headless: bool,
@@ -3443,6 +3707,7 @@ fn start<'py>(
     stealth: String,
     adblock: Option<&Bound<'py, PyAny>>,
     hide_window: bool,
+    reuse_existing: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let data_dir = py_to_opt_path(user_data_dir)?;
     let bin_path = py_to_opt_path(browser_path)?;
@@ -3460,6 +3725,7 @@ fn start<'py>(
             stealth_mode,
             adblock_cfg,
             hide_window,
+            reuse_existing,
         )
         .await
         .map_err(rt)?;
