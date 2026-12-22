@@ -1733,15 +1733,20 @@ impl BrowserProcess {
     }
 
     /// Non-blocking async graceful shutdown so stopping many browsers in parallel never starves Tokio workers.
-    pub async fn wait_graceful_or_kill_async(&mut self, max_wait: Duration) {
+    pub async fn wait_graceful_or_kill_async(mut self, max_wait: Duration) {
         let deadline = tokio::time::Instant::now() + max_wait;
         while tokio::time::Instant::now() < deadline {
             if !self.child.is_alive() {
+                let _ = tokio::task::spawn_blocking(move || drop(self)).await;
                 return;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        self.kill();
+        let _ = tokio::task::spawn_blocking(move || {
+            self.kill();
+            drop(self);
+        })
+        .await;
     }
 
     /// Kill and reap so Chrome releases the profile directory before it is deleted.

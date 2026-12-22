@@ -1424,7 +1424,7 @@ impl BrowserCore {
             )
             .await;
             self.conn.close();
-            if let Some(mut proc) = self.process.lock().await.take() {
+            if let Some(proc) = self.process.lock().await.take() {
                 proc.wait_graceful_or_kill_async(std::time::Duration::from_millis(1500))
                     .await;
             } else {
@@ -1461,7 +1461,7 @@ impl BrowserCore {
         )
         .await;
         self.conn.close();
-        if let Some(mut proc) = self.process.lock().await.take() {
+        if let Some(proc) = self.process.lock().await.take() {
             proc.wait_graceful_or_kill_async(std::time::Duration::from_millis(1500))
                 .await;
         }
@@ -1918,7 +1918,7 @@ impl PyTab {
         let sid = self.inner.session_id().to_string();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let res = t.close().await;
-            evict_python_session(&sid);
+            let _ = tokio::task::spawn_blocking(move || evict_python_session(&sid)).await;
             res.map_err(rt)
         })
     }
@@ -3080,7 +3080,7 @@ impl PyBrowserContext {
         let cid = self.context_id.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let res = b.dispose_context(&cid).await;
-            evict_python_context(&cid);
+            let _ = tokio::task::spawn_blocking(move || evict_python_context(&cid)).await;
             res.map_err(rt)
         })
     }
@@ -3100,7 +3100,7 @@ impl PyBrowserContext {
         let cid = self.context_id.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let _ = b.dispose_context(&cid).await;
-            evict_python_context(&cid);
+            let _ = tokio::task::spawn_blocking(move || evict_python_context(&cid)).await;
             Ok::<bool, PyErr>(false)
         })
     }
@@ -3371,7 +3371,7 @@ impl PyBrowser {
         let c = Arc::clone(&self.inner);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let sids = c.stop().await;
-            evict_python_sessions(&sids);
+            let _ = tokio::task::spawn_blocking(move || evict_python_sessions(&sids)).await;
             Ok::<(), PyErr>(())
         })
     }
@@ -3390,7 +3390,7 @@ impl PyBrowser {
         let c = Arc::clone(&self.inner);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let sids = c.stop().await;
-            evict_python_sessions(&sids);
+            let _ = tokio::task::spawn_blocking(move || evict_python_sessions(&sids)).await;
             Ok::<bool, PyErr>(false)
         })
     }

@@ -58,9 +58,13 @@ impl CdpConnection {
         cfg.max_message_size = None;
         cfg.max_frame_size = None;
 
-        let (ws_stream, _) = connect_async_with_config(ws_url, Some(cfg), false)
-            .await
-            .map_err(|e| DriverError::Connection(format!("Không kết nối được WebSocket CDP: {}", e)))?;
+        let (ws_stream, _) = tokio::time::timeout(
+            Duration::from_secs(15),
+            connect_async_with_config(ws_url, Some(cfg), false),
+        )
+        .await
+        .map_err(|_| DriverError::Timeout("Timeout 15s khi kết nối WebSocket CDP".to_string()))?
+        .map_err(|e| DriverError::Connection(format!("Không kết nối được WebSocket CDP: {}", e)))?;
 
         let (mut write, mut read) = ws_stream.split();
         let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel::<String>();
