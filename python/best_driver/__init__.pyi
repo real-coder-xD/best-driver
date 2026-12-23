@@ -26,6 +26,11 @@ LocatorState = Literal["attached", "visible", "hidden", "detached"]
 WindowState = Literal["normal", "minimized", "maximized", "fullscreen"]
 StealthMode = Literal["standard", "minimal", "aggressive", "off"]
 PoolMode = Literal["context", "browser"]
+OverlayMode = Literal["cdp", "shadow"]
+ClearOverlayMode = Literal["all", "cdp", "shadow"]
+HudPosition = Literal["top-right", "top-left", "bottom-right", "bottom-left"]
+ToastLevel = Literal["info", "success", "warn", "error"]
+ToastTheme = Literal["dark", "light", "glass", "minimal", "neon"]
 
 _T = TypeVar("_T")
 _R = TypeVar("_R")
@@ -556,11 +561,18 @@ class Tab:
         ...
 
     # Reading & evaluation
-    async def evaluate(self, expression: str, isolated: bool = False) -> Any:
+    async def evaluate(
+        self,
+        expression: str,
+        isolated: bool = False,
+        world_name: Optional[str] = None,
+    ) -> Any:
         """Evaluate a JS expression (awaits Promises) and return its JSON-deserialized value.
 
-        When `isolated=True`, executes inside a stealth CDP isolated world (`Page.createIsolatedWorld`)
-        sharing the live DOM while completely isolated from page-level monkey-patch traps (e.g. `mainWorldExecution`).
+        When `isolated=True` (or `world_name` is set), executes inside a stealth CDP isolated world
+        (`Page.createIsolatedWorld`) sharing the live DOM while completely isolated from page-level
+        monkey-patch traps (e.g. `mainWorldExecution`). Pass a shared `world_name` (e.g. `"__bd_iso"`)
+        to share isolated-world state with `add_init_script(..., isolated=True, world_name=...)`.
         """
         ...
 
@@ -1065,8 +1077,78 @@ class Tab:
         """Owning `BrowserContext` identifier, or `None` for the default context."""
         ...
 
-    async def add_init_script(self, script: str) -> str:
-        """Inject JavaScript via `Page.addScriptToEvaluateOnNewDocument` before any page script runs."""
+    async def add_init_script(
+        self,
+        script: str,
+        isolated: bool = False,
+        world_name: Optional[str] = None,
+    ) -> str:
+        """Inject JavaScript via `Page.addScriptToEvaluateOnNewDocument` before any page script runs.
+
+        When `isolated=True` (or `world_name` is set), executes inside a dedicated V8 isolated world
+        (`worldName`, defaulting to `"__bd_iso"`) on every navigation — invisible to Main World globals/prototypes.
+        """
+        ...
+
+    async def highlight(
+        self,
+        target: Union[str, tuple[float, float, float, float], Sequence[float], ElementRect],
+        *,
+        mode: OverlayMode = "cdp",
+        color: Optional[str] = None,
+        outline_color: Optional[str] = None,
+        label: Optional[str] = None,
+        duration_ms: int = 0,
+    ) -> None:
+        """Visually highlight an element (Smart Locator `str`, piercing Closed Shadow DOM) or viewport rect `(x, y, width, height)`.
+
+        - `mode="cdp"` (Level 2): Chromium native CDP `Overlay.highlightNode`/`highlightRect` — **zero DOM nodes, zero JS**.
+        - `mode="shadow"` (Level 1): 60fps Closed `#shadow-root` overlay inside an isolated V8 world using `adoptedStyleSheets`
+          (strict-CSP `style-src 'none'` safe, zero inline `style` attributes, live scroll/resize tracking for DOM selectors,
+          `pointer-events: none`, supports `label` and stacking multiple boxes).
+        """
+        ...
+
+    async def draw_hud(
+        self,
+        content: str,
+        *,
+        html: bool = False,
+        position: HudPosition = "top-right",
+        theme: ToastTheme = "dark",
+        accent: Optional[str] = None,
+        style: Optional[Union[str, dict[str, str]]] = None,
+    ) -> None:
+        """Draw or update a floating HUD badge/panel inside an Isolated World + Closed `#shadow-root` using `adoptedStyleSheets`
+        (strict-CSP `style-src 'none'` safe, zero inline `style` attributes, `pointer-events: none`, zero Main World touch).
+
+        Built-in themes: `"dark"` (default), `"light"`, `"glass"`, `"minimal"`, `"neon"`.
+        Pass `accent` (CSS color) and/or `style` (CSS string or `dict[str, str]`) to customize.
+        """
+        ...
+
+    async def toast(
+        self,
+        message: str,
+        *,
+        level: ToastLevel = "info",
+        duration_ms: int = 3000,
+        position: HudPosition = "top-right",
+        theme: ToastTheme = "dark",
+        accent: Optional[str] = None,
+        icon: Optional[str] = None,
+        style: Optional[Union[str, dict[str, str]]] = None,
+    ) -> None:
+        """Show a stacked, auto-dismissing toast notification inside an Isolated World + Closed `#shadow-root` using `adoptedStyleSheets`
+        (strict-CSP `style-src 'none'` safe, zero inline `style` attributes, `pointer-events: none`, zero Main World touch).
+
+        Built-in themes: `"dark"` (default), `"light"`, `"glass"`, `"minimal"`, `"neon"`.
+        Pass `accent` (CSS color), `icon` (string, or `""` to hide), and/or `style` (CSS string or `dict[str, str]`) to customize.
+        """
+        ...
+
+    async def clear_overlay(self, mode: ClearOverlayMode = "all") -> None:
+        """Clear visual highlights/HUD (`mode`: `"all"`, `"cdp"`, or `"shadow"`), disabling CDP `Overlay` and/or removing the Closed Shadow host."""
         ...
 
     async def fetch(
@@ -1817,8 +1899,13 @@ class BrowserContext:
         """Proxy URL bound specifically to this context, or `None`."""
         ...
 
-    async def add_init_script(self, script: str) -> None:
-        """Inject JavaScript before any page script runs for all current and future tabs in this context."""
+    async def add_init_script(
+        self,
+        script: str,
+        isolated: bool = False,
+        world_name: Optional[str] = None,
+    ) -> None:
+        """Inject JavaScript before any page script runs for all current and future tabs in this context (`isolated=True` runs in a stealth V8 isolated world)."""
         ...
 
     async def main_tab(self) -> Tab:

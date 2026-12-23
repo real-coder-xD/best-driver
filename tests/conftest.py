@@ -120,6 +120,21 @@ class _FixtureHandler(http.server.BaseHTTPRequestHandler):
             self._send(200, "application/json", body)
         elif self.path == "/blocked.js":
             self._send(200, "application/javascript", b"window.__blocked = true;")
+        elif self.path == "/strict-csp":
+            body = (
+                b"<!doctype html><html><head><title>Strict CSP</title></head>"
+                b"<body>"
+                b"<div id='spacer-top'>&nbsp;<br><br><br><br><br><br><br><br><br><br><br><br><br><br><br></div>"
+                b"<button id='scroll-target'>Scroll Target</button>"
+                b"<div>" + (b"<p>line</p>" * 120) + b"</div>"
+                b"</body></html>"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'none';")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         else:
             self._send(404, "text/plain", b"not found")
 

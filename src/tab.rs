@@ -48,6 +48,8 @@ pub struct Tab {
     needs_dom_domain_css: Arc<AtomicBool>,
     last_doc_url: Arc<StdMutex<String>>,
     fetch_suspended_for_route: StdMutex<bool>,
+    overlay_enabled: Arc<AtomicBool>,
+    overlay_gen: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Drop for Tab {
@@ -106,6 +108,8 @@ impl Tab {
             needs_dom_domain_css: Arc::new(AtomicBool::new(false)),
             last_doc_url: Arc::new(StdMutex::new(String::new())),
             fetch_suspended_for_route: StdMutex::new(false),
+            overlay_enabled: Arc::new(AtomicBool::new(false)),
+            overlay_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
@@ -352,6 +356,7 @@ impl Tab {
         expression: &str,
         return_by_value: bool,
         isolated: bool,
+        world_name: Option<&str>,
     ) -> DriverResult<Value> {
         let mut params = Map::new();
         params.insert("expression".into(), json!(expression));
@@ -359,7 +364,9 @@ impl Tab {
         params.insert("awaitPromise".into(), json!(true));
         params.insert("userGesture".into(), json!(true));
 
-        if isolated || self.frame_id().is_some() {
+        let use_isolated = isolated || world_name.is_some() || self.frame_id().is_some();
+        if use_isolated {
+            let wname = world_name.unwrap_or("");
             let fid = self.resolve_isolated_frame_id().await?;
             let world = match self
                 .cdp
@@ -367,7 +374,7 @@ impl Tab {
                     "Page.createIsolatedWorld",
                     json!({
                         "frameId": fid,
-                        "worldName": "",
+                        "worldName": wname,
                         "grantUniveralAccess": true
                     }),
                 )
@@ -386,7 +393,7 @@ impl Tab {
                             "Page.createIsolatedWorld",
                             json!({
                                 "frameId": live_fid,
-                                "worldName": "",
+                                "worldName": wname,
                                 "grantUniveralAccess": true
                             }),
                         )
@@ -414,15 +421,20 @@ impl Tab {
     }
 
     async fn eval_raw(&self, expression: &str, return_by_value: bool) -> DriverResult<Value> {
-        self.eval_raw_in_world(expression, return_by_value, false).await
+        self.eval_raw_in_world(expression, return_by_value, false, None).await
     }
 
     pub async fn evaluate(&self, expression: &str) -> DriverResult<Value> {
-        self.evaluate_in_world(expression, false).await
+        self.evaluate_in_world(expression, false, None).await
     }
 
-    pub async fn evaluate_in_world(&self, expression: &str, isolated: bool) -> DriverResult<Value> {
-        let res = self.eval_raw_in_world(expression, true, isolated).await?;
+    pub async fn evaluate_in_world(
+        &self,
+        expression: &str,
+        isolated: bool,
+        world_name: Option<&str>,
+    ) -> DriverResult<Value> {
+        let res = self.eval_raw_in_world(expression, true, isolated, world_name).await?;
         Ok(res.pointer("/result/value").cloned().unwrap_or(Value::Null))
     }
 
@@ -2100,6 +2112,8 @@ impl Tab {
             needs_dom_domain_css: Arc::new(AtomicBool::new(false)),
             last_doc_url: Arc::new(StdMutex::new(String::new())),
             fetch_suspended_for_route: StdMutex::new(false),
+            overlay_enabled: Arc::new(AtomicBool::new(false)),
+            overlay_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
@@ -3536,16 +3550,702 @@ impl Tab {
         self.sync_fetch_handler().await
     }
 
-    pub async fn add_init_script(&self, source: &str) -> DriverResult<String> {
+    pub async fn add_init_script(
+        &self,
+        source: &str,
+        isolated: bool,
+        world_name: Option<&str>,
+    ) -> DriverResult<String> {
+        let mut params = Map::new();
+        params.insert("source".into(), json!(source));
+        if isolated || world_name.is_some() {
+            // Non-empty `worldName` makes Chromium execute the script inside a dedicated V8 isolated world
+            // on every document navigation (invisible to Main World globals/prototypes).
+            let wname = world_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("__bd_iso");
+            params.insert("worldName".into(), json!(wname));
+        }
         let res = self
             .cdp
-            .call("Page.addScriptToEvaluateOnNewDocument", json!({ "source": source }))
+            .call("Page.addScriptToEvaluateOnNewDocument", Value::Object(params))
             .await?;
         Ok(res
             .get("identifier")
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string())
+    }
+
+    /// Parses CSS color (`#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb(...)`, `rgba(...)`) into `(r, g, b, a)`.
+    fn parse_rgba_color(raw: Option<&str>, default: (u8, u8, u8, f64)) -> (u8, u8, u8, f64) {
+        let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return default;
+        };
+        if let Some(hex) = s.strip_prefix('#') {
+            let bytes = hex.as_bytes();
+            let hex_val = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            let pair = |hi: u8, lo: u8| -> Option<u8> { Some((hex_val(hi)? << 4) | hex_val(lo)?) };
+            if bytes.len() == 3 {
+                if let (Some(r), Some(g), Some(b)) = (hex_val(bytes[0]), hex_val(bytes[1]), hex_val(bytes[2])) {
+                    return (r * 17, g * 17, b * 17, default.3);
+                }
+            } else if bytes.len() == 6 {
+                if let (Some(r), Some(g), Some(b)) = (pair(bytes[0], bytes[1]), pair(bytes[2], bytes[3]), pair(bytes[4], bytes[5])) {
+                    return (r, g, b, default.3);
+                }
+            } else if bytes.len() == 8 {
+                if let (Some(r), Some(g), Some(b), Some(a)) = (
+                    pair(bytes[0], bytes[1]),
+                    pair(bytes[2], bytes[3]),
+                    pair(bytes[4], bytes[5]),
+                    pair(bytes[6], bytes[7]),
+                ) {
+                    return (r, g, b, (a as f64) / 255.0);
+                }
+            }
+        }
+        let lower = s.to_ascii_lowercase();
+        let inner = lower
+            .strip_prefix("rgba(")
+            .or_else(|| lower.strip_prefix("rgb("))
+            .and_then(|rest| rest.strip_suffix(')'));
+        if let Some(body) = inner {
+            let parts: Vec<&str> = body.split(',').map(str::trim).collect();
+            if parts.len() >= 3 {
+                if let (Ok(r), Ok(g), Ok(b)) = (
+                    parts[0].parse::<u8>(),
+                    parts[1].parse::<u8>(),
+                    parts[2].parse::<u8>(),
+                ) {
+                    let a = parts
+                        .get(3)
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .map(|v| v.clamp(0.0, 1.0))
+                        .unwrap_or(default.3);
+                    return (r, g, b, a);
+                }
+            }
+        }
+        default
+    }
+
+    async fn resolve_selector_isolated(&self, query: &str) -> DriverResult<(i64, Value)> {
+        let expr = sel_expr(query);
+        if let Ok(res) = self.eval_raw_in_world(&expr, false, true, None).await {
+            if let Some(object_id) = res.pointer("/result/objectId").and_then(|v| v.as_str()) {
+                return self.describe_and_release_object(object_id).await;
+            }
+        }
+        if let Ok(ids) = self.pierce_find_ids(query).await {
+            if let Some(&nid) = ids.first() {
+                if let Ok(node) = self.describe_backend_node(nid).await {
+                    return Ok(node);
+                }
+            }
+        }
+        Err(DriverError::NotFound(format!(
+            "Không tìm thấy phần tử để highlight: '{}'",
+            query
+        )))
+    }
+
+    /// Shared theme presets for `draw_hud` and `toast` (`dark`, `light`, `glass`, `minimal`, `neon`).
+    fn overlay_theme_css(theme: &str, accent: &str) -> DriverResult<(String, &'static str)> {
+        match theme.trim().to_ascii_lowercase().as_str() {
+            "dark" => Ok((
+                format!(
+                    "background:rgba(15,23,42,0.92);color:#f1f5f9;\
+                     border:1px solid {a};border-left:4px solid {a};border-radius:8px;\
+                     box-shadow:0 6px 20px rgba(0,0,0,0.38);",
+                    a = accent
+                ),
+                "#0b1120",
+            )),
+            "light" => Ok((
+                format!(
+                    "background:rgba(255,255,255,0.97);color:#0f172a;\
+                     border:1px solid rgba(15,23,42,0.12);border-left:4px solid {a};border-radius:8px;\
+                     box-shadow:0 8px 24px rgba(15,23,42,0.14);",
+                    a = accent
+                ),
+                "#ffffff",
+            )),
+            "glass" => Ok((
+                format!(
+                    "background:rgba(15,23,42,0.58);color:#f8fafc;\
+                     backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);\
+                     border:1px solid rgba(255,255,255,0.22);border-left:4px solid {a};border-radius:10px;\
+                     box-shadow:0 8px 28px rgba(0,0,0,0.32);",
+                    a = accent
+                ),
+                "#0b1120",
+            )),
+            "minimal" => Ok((
+                format!(
+                    "background:#111827;color:#e5e7eb;padding:6px 10px;\
+                     border:1px solid rgba(255,255,255,0.12);border-left:3px solid {a};border-radius:5px;\
+                     box-shadow:none;",
+                    a = accent
+                ),
+                "#0b1120",
+            )),
+            "neon" => Ok((
+                format!(
+                    "background:rgba(5,8,22,0.94);color:{a};\
+                     border:1px solid {a};border-left:4px solid {a};border-radius:8px;\
+                     box-shadow:0 0 18px {a}, inset 0 0 8px rgba(255,255,255,0.06);",
+                    a = accent
+                ),
+                "#050816",
+            )),
+            other => Err(DriverError::InvalidInput(format!(
+                "theme không hợp lệ '{}'; hỗ trợ 'dark', 'light', 'glass', 'minimal', 'neon'",
+                other
+            ))),
+        }
+    }
+
+    /// Strict-CSP-safe (`shadow.adoptedStyleSheets`, zero inline `style` attributes) Closed Shadow DOM
+    /// overlay bootstrap shared across `highlight(mode="shadow")`, `draw_hud()`, and `toast()`.
+    fn overlay_boot_js() -> &'static str {
+        r#"
+        const ensureOverlay = () => {
+            let s = globalThis.__bdOverlay;
+            if (s && s.host && s.host.isConnected) return s;
+            const host = document.createElement('div');
+            const shadow = host.attachShadow({ mode: 'closed' });
+            const base = new CSSStyleSheet();
+            base.replaceSync(
+                ':host{position:fixed!important;inset:0!important;pointer-events:none!important;z-index:2147483647!important;display:block!important;}' +
+                '.bd-layer{position:fixed;inset:0;pointer-events:none;}' +
+                '.bd-box{position:fixed;box-sizing:border-box;pointer-events:none;border-radius:4px;}' +
+                '.bd-lbl{position:absolute;left:-2px;top:-22px;padding:1px 6px;white-space:nowrap;color:#0b1120;font:600 11px/18px monospace;border-radius:3px;pointer-events:none;}' +
+                '.bd-hud{position:fixed;padding:7px 11px;max-width:420px;font:600 12px/1.45 monospace;pointer-events:none;white-space:pre-wrap;}' +
+                '.bd-stk{position:fixed;display:flex;flex-direction:column;gap:8px;pointer-events:none;}' +
+                '.bd-stk-tl{top:12px;left:12px;align-items:flex-start;}' +
+                '.bd-stk-tr{top:12px;right:12px;align-items:flex-end;}' +
+                '.bd-stk-bl{bottom:12px;left:12px;align-items:flex-start;flex-direction:column-reverse;}' +
+                '.bd-stk-br{bottom:12px;right:12px;align-items:flex-end;flex-direction:column-reverse;}' +
+                '.bd-toast{display:flex;align-items:center;gap:8px;max-width:420px;padding:8px 12px;font:600 12px/1.4 monospace;pointer-events:none;white-space:pre-wrap;transition:opacity 180ms ease;}' +
+                '.bd-badge{display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 3px;border-radius:999px;font:700 11px/1 monospace;flex-shrink:0;}' +
+                '.bd-fade{opacity:0!important;}'
+            );
+            const dyn = new CSSStyleSheet();
+            shadow.adoptedStyleSheets = [base, dyn];
+            const layer = document.createElement('div');
+            layer.className = 'bd-layer';
+            shadow.appendChild(layer);
+            (document.documentElement || document.body).appendChild(host);
+            const rules = new Map();
+            const trackers = new Set();
+            const flush = () => {
+                let css = '';
+                for (const v of rules.values()) css += v;
+                dyn.replaceSync(css);
+            };
+            let rafPending = false;
+            let ro = null;
+            const unbindTrackers = () => {
+                if (s && s.bound) {
+                    window.removeEventListener('scroll', onMove, true);
+                    window.removeEventListener('resize', onMove, true);
+                    s.bound = false;
+                }
+                if (ro) {
+                    try { ro.disconnect(); } catch (_) {}
+                    ro = null;
+                }
+            };
+            const syncTrackers = () => {
+                rafPending = false;
+                let changed = false;
+                for (const tr of Array.from(trackers)) {
+                    if (!tr.el || !tr.el.isConnected || !tr.box.isConnected) {
+                        trackers.delete(tr);
+                        if (ro && tr.el) {
+                            try { ro.unobserve(tr.el); } catch (_) {}
+                        }
+                        continue;
+                    }
+                    const r = tr.el.getBoundingClientRect();
+                    const rule = '.' + tr.cls + '{left:' + r.left + 'px;top:' + r.top + 'px;width:' + Math.max(1, r.width) + 'px;height:' + Math.max(1, r.height) + 'px;' + tr.extra + '}';
+                    if (rules.get(tr.cls) !== rule) {
+                        rules.set(tr.cls, rule);
+                        changed = true;
+                    }
+                }
+                if (changed) flush();
+                if (trackers.size === 0) unbindTrackers();
+            };
+            const onMove = () => {
+                if (!rafPending) {
+                    rafPending = true;
+                    requestAnimationFrame(syncTrackers);
+                }
+            };
+            s = {
+                host, shadow, base, dyn, layer, hud: null, toasts: {},
+                rules, trackers, hudStyleKeys: [], seq: 0, bound: false,
+                setRule(k, css) { rules.set(k, css); flush(); },
+                delRule(k) { if (rules.delete(k)) flush(); },
+                clearHudHtmlStyles() {
+                    if (this.hudStyleKeys.length === 0) return;
+                    for (const k of this.hudStyleKeys) rules.delete(k);
+                    this.hudStyleKeys.length = 0;
+                    flush();
+                },
+                setHudHtml(rawHtml) {
+                    for (const k of this.hudStyleKeys) rules.delete(k);
+                    this.hudStyleKeys.length = 0;
+                    const tpl = document.createElement('template');
+                    tpl.innerHTML = rawHtml;
+                    for (const el of tpl.content.querySelectorAll('[style]')) {
+                        const raw = (el.getAttribute('style') || '').trim();
+                        el.removeAttribute('style');
+                        if (raw) {
+                            const k = 'bd-hs-' + (++this.seq);
+                            el.classList.add(k);
+                            rules.set(k, '.' + k + '{' + raw + '}');
+                            this.hudStyleKeys.push(k);
+                        }
+                    }
+                    flush();
+                    this.hud.replaceChildren(tpl.content);
+                },
+                addTracker(tr) {
+                    trackers.add(tr);
+                    if (!this.bound) {
+                        window.addEventListener('scroll', onMove, { passive: true, capture: true });
+                        window.addEventListener('resize', onMove, { passive: true, capture: true });
+                        this.bound = true;
+                    }
+                    if (typeof ResizeObserver === 'function') {
+                        if (!ro) {
+                            ro = new ResizeObserver(onMove);
+                            if (document.documentElement) ro.observe(document.documentElement);
+                            if (document.body) ro.observe(document.body);
+                        }
+                        if (tr.el) {
+                            try { ro.observe(tr.el); } catch (_) {}
+                        }
+                    }
+                },
+                removeTracker(tr) {
+                    trackers.delete(tr);
+                    if (trackers.size === 0) {
+                        unbindTrackers();
+                    } else if (ro && tr.el) {
+                        let stillUsed = false;
+                        for (const other of trackers) {
+                            if (other.el === tr.el) { stillUsed = true; break; }
+                        }
+                        if (!stillUsed) {
+                            try { ro.unobserve(tr.el); } catch (_) {}
+                        }
+                    }
+                },
+                destroy() {
+                    unbindTrackers();
+                    trackers.clear();
+                    this.hudStyleKeys.length = 0;
+                    rules.clear();
+                    try { host.remove(); } catch (_) {}
+                },
+            };
+            globalThis.__bdOverlay = s;
+            return s;
+        };
+        "#
+    }
+
+    /// Highlights a selector (including Closed `#shadow-root`) or viewport rectangle `(x, y, width, height)`.
+    /// - `mode == "cdp"` (Level 2): uses Chromium's native CDP `Overlay` domain — **zero DOM nodes, zero JS**.
+    /// - `mode == "shadow"` (Level 1): draws smoothly at 60fps inside an isolated V8 world + Closed `#shadow-root`
+    ///   using `shadow.adoptedStyleSheets` (strict-CSP `style-src 'none'` safe, zero inline `style` attributes,
+    ///   live scroll/resize tracking for DOM selectors, `pointer-events: none`, supports `label` and stacking boxes).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn highlight(
+        &self,
+        selector: Option<&str>,
+        rect: Option<(f64, f64, f64, f64)>,
+        mode: &str,
+        color: Option<&str>,
+        outline_color: Option<&str>,
+        label: Option<&str>,
+        duration_ms: u64,
+    ) -> DriverResult<()> {
+        let mode_norm = mode.trim().to_ascii_lowercase();
+        if mode_norm != "cdp" && mode_norm != "shadow" {
+            return Err(DriverError::InvalidInput(format!(
+                "mode không hợp lệ '{}'; chỉ hỗ trợ 'cdp' hoặc 'shadow'",
+                mode
+            )));
+        }
+
+        let fill = Self::parse_rgba_color(color, (56, 189, 248, 0.22));
+        let outline = Self::parse_rgba_color(outline_color, (56, 189, 248, 0.95));
+
+        if mode_norm == "cdp" {
+            if !self.overlay_enabled.swap(true, Ordering::SeqCst) {
+                self.cdp.call("Overlay.enable", json!({})).await?;
+            }
+            let cdp_fill = json!({ "r": fill.0, "g": fill.1, "b": fill.2, "a": fill.3 });
+            let cdp_outline = json!({ "r": outline.0, "g": outline.1, "b": outline.2, "a": outline.3 });
+
+            if let Some(q) = selector {
+                let (backend_node_id, _meta) = self.resolve_selector_isolated(q).await?;
+                self.cdp
+                    .call(
+                        "Overlay.highlightNode",
+                        json!({
+                            "backendNodeId": backend_node_id,
+                            "highlightConfig": {
+                                "showInfo": true,
+                                "showStyles": false,
+                                "contentColor": cdp_fill,
+                                "borderColor": cdp_outline,
+                                "paddingColor": { "r": fill.0, "g": fill.1, "b": fill.2, "a": (fill.3 * 0.5) },
+                            }
+                        }),
+                    )
+                    .await?;
+            } else if let Some((x, y, w, h)) = rect {
+                self.cdp
+                    .call(
+                        "Overlay.highlightRect",
+                        json!({
+                            "x": x.round() as i64,
+                            "y": y.round() as i64,
+                            "width": w.max(1.0).round() as i64,
+                            "height": h.max(1.0).round() as i64,
+                            "color": cdp_fill,
+                            "outlineColor": cdp_outline,
+                        }),
+                    )
+                    .await?;
+            } else {
+                return Err(DriverError::InvalidInput(
+                    "target phải là selector (str) hoặc rect (x, y, width, height)".to_string(),
+                ));
+            }
+
+            let gen = self.overlay_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            if duration_ms > 0 {
+                let cdp_c = Arc::clone(&self.cdp);
+                let gen_ref = Arc::clone(&self.overlay_gen);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(duration_ms)).await;
+                    if gen_ref.load(Ordering::SeqCst) == gen {
+                        let _ = cdp_c.call("Overlay.hideHighlight", json!({})).await;
+                    }
+                });
+            }
+            return Ok(());
+        }
+
+        // Level 1: Isolated World (`__bd_overlay`) + Closed `#shadow-root` + `adoptedStyleSheets`
+        let (x, y, w, h) = if let Some(q) = selector {
+            let (_nid, meta) = self.resolve_selector_isolated(q).await?;
+            let rx = meta.pointer("/rect/x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let ry = meta.pointer("/rect/y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let rw = meta.pointer("/rect/width").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let rh = meta.pointer("/rect/height").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            (rx, ry, rw.max(1.0), rh.max(1.0))
+        } else if let Some(r) = rect {
+            (r.0, r.1, r.2.max(1.0), r.3.max(1.0))
+        } else {
+            return Err(DriverError::InvalidInput(
+                "target phải là selector (str) hoặc rect (x, y, width, height)".to_string(),
+            ));
+        };
+
+        let fill_css = format!("rgba({},{},{},{:.3})", fill.0, fill.1, fill.2, fill.3);
+        let outline_css = format!("rgba({},{},{},{:.3})", outline.0, outline.1, outline.2, outline.3);
+        let label_js = match label {
+            Some(l) if !l.is_empty() => js_str(l),
+            _ => "null".to_string(),
+        };
+        let track_expr = match selector {
+            Some(q) => format!("(() => {{ try {{ return {}; }} catch (_) {{ return null; }} }})()", sel_expr(q)),
+            None => "null".to_string(),
+        };
+        let extra_box_css = format!("background:{};border:2px solid {};", fill_css, outline_css);
+
+        let js = format!(
+            r#"(() => {{
+                {boot}
+                const state = ensureOverlay();
+                const id = ++state.seq;
+                const cls = 'bd-b-' + id;
+                const lblCls = 'bd-bl-' + id;
+                const extra = {extra_css};
+                const trackedEl = {track_expr};
+                let bx = {x}, by = {y}, bw = {w}, bh = {h};
+                if (trackedEl && trackedEl.getBoundingClientRect) {{
+                    const r = trackedEl.getBoundingClientRect();
+                    if (r.width > 0 || r.height > 0) {{
+                        bx = r.left; by = r.top; bw = Math.max(1, r.width); bh = Math.max(1, r.height);
+                    }}
+                }}
+                state.setRule(cls, '.' + cls + '{{left:' + bx + 'px;top:' + by + 'px;width:' + bw + 'px;height:' + bh + 'px;' + extra + '}}');
+                const box = document.createElement('div');
+                box.className = 'bd-box ' + cls;
+                const lbl = {label_js};
+                if (lbl !== null) {{
+                    state.setRule(lblCls, '.' + lblCls + '{{background:' + {outline_css} + ';}}');
+                    const tag = document.createElement('div');
+                    tag.className = 'bd-lbl ' + lblCls;
+                    tag.textContent = lbl;
+                    box.appendChild(tag);
+                }}
+                state.layer.appendChild(box);
+                let trackerObj = null;
+                if (trackedEl && trackedEl.getBoundingClientRect) {{
+                    trackerObj = {{ el: trackedEl, box, cls, extra }};
+                    state.addTracker(trackerObj);
+                }}
+                const dur = {duration_ms};
+                if (dur > 0) {{
+                    setTimeout(() => {{
+                        try {{
+                            box.remove();
+                            if (trackerObj) state.removeTracker(trackerObj);
+                            state.delRule(cls);
+                            state.delRule(lblCls);
+                        }} catch (_) {{}}
+                    }}, dur);
+                }}
+                return true;
+            }})()"#,
+            boot = Self::overlay_boot_js(),
+            extra_css = js_str(&extra_box_css),
+            track_expr = track_expr,
+            x = x,
+            y = y,
+            w = w,
+            h = h,
+            label_js = label_js,
+            outline_css = js_str(&outline_css),
+            duration_ms = duration_ms,
+        );
+        let _ = self.evaluate_in_world(&js, true, Some("__bd_overlay")).await?;
+        Ok(())
+    }
+
+    /// Draws or updates a floating HUD badge/panel inside an Isolated World + Closed `#shadow-root`
+    /// using `shadow.adoptedStyleSheets` (strict-CSP `style-src 'none'` safe, zero inline `style` attributes,
+    /// `pointer-events: none`, zero Main World touch). Supports the same 5 themes (`dark`, `light`, `glass`,
+    /// `minimal`, `neon`) plus custom `accent` and `style` overrides as `toast()`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn draw_hud(
+        &self,
+        content: &str,
+        html: bool,
+        position: &str,
+        theme: &str,
+        accent: Option<&str>,
+        style: Option<&str>,
+    ) -> DriverResult<()> {
+        let pos_css = match position.trim().to_ascii_lowercase().as_str() {
+            "top-left" => "top:12px;left:12px;",
+            "bottom-left" => "bottom:12px;left:12px;",
+            "bottom-right" => "bottom:12px;right:12px;",
+            "top-right" => "top:12px;right:12px;",
+            other => {
+                return Err(DriverError::InvalidInput(format!(
+                    "position không hợp lệ '{}'; hỗ trợ 'top-right', 'top-left', 'bottom-right', 'bottom-left'",
+                    other
+                )));
+            }
+        };
+        let eff_accent = accent
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("#38bdf8");
+        let (theme_css, _) = Self::overlay_theme_css(theme, eff_accent)?;
+        let extra_style = style.unwrap_or("");
+        let hud_rule = format!(".bd-hud-active{{{}{}{}}}", pos_css, theme_css, extra_style);
+
+        let js = format!(
+            r#"(() => {{
+                {boot}
+                const state = ensureOverlay();
+                if (!state.hud || !state.hud.isConnected) {{
+                    const hud = document.createElement('div');
+                    hud.className = 'bd-hud bd-hud-active';
+                    state.shadow.appendChild(hud);
+                    state.hud = hud;
+                }}
+                state.setRule('hud', {hud_rule});
+                if ({is_html}) {{
+                    state.setHudHtml({content});
+                }} else {{
+                    state.clearHudHtmlStyles();
+                    state.hud.textContent = {content};
+                }}
+                return true;
+            }})()"#,
+            boot = Self::overlay_boot_js(),
+            hud_rule = js_str(&hud_rule),
+            is_html = if html { "true" } else { "false" },
+            content = js_str(content),
+        );
+        let _ = self.evaluate_in_world(&js, true, Some("__bd_overlay")).await?;
+        Ok(())
+    }
+
+    /// Displays a non-intrusive auto-dismissing toast notification inside an Isolated World +
+    /// Closed `#shadow-root` using `shadow.adoptedStyleSheets` (strict-CSP `style-src 'none'` safe,
+    /// zero inline `style` attributes, `pointer-events: none`, zero Main World touch, stacks cleanly).
+    /// Supports built-in themes (`"dark"`, `"light"`, `"glass"`, `"minimal"`, `"neon"`) plus custom
+    /// `accent`, `icon`, and CSS `style` overrides.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn toast(
+        &self,
+        message: &str,
+        level: &str,
+        duration_ms: u64,
+        position: &str,
+        theme: &str,
+        accent: Option<&str>,
+        icon: Option<&str>,
+        style: Option<&str>,
+    ) -> DriverResult<()> {
+        let (default_accent, default_icon) = match level.trim().to_ascii_lowercase().as_str() {
+            "info" => ("#38bdf8", "i"),
+            "success" | "ok" => ("#34d399", "✓"),
+            "warn" | "warning" => ("#fbbf24", "!"),
+            "error" | "err" => ("#f87171", "✕"),
+            other => {
+                return Err(DriverError::InvalidInput(format!(
+                    "level không hợp lệ '{}'; hỗ trợ 'info', 'success', 'warn', 'error'",
+                    other
+                )));
+            }
+        };
+        let eff_accent = accent
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_accent);
+        let eff_icon = icon.unwrap_or(default_icon);
+
+        let pos_key = match position.trim().to_ascii_lowercase().as_str() {
+            "top-left" => "tl",
+            "bottom-left" => "bl",
+            "bottom-right" => "br",
+            "top-right" => "tr",
+            other => {
+                return Err(DriverError::InvalidInput(format!(
+                    "position không hợp lệ '{}'; hỗ trợ 'top-right', 'top-left', 'bottom-right', 'bottom-left'",
+                    other
+                )));
+            }
+        };
+
+        let (theme_css, badge_text_color) = Self::overlay_theme_css(theme, eff_accent)?;
+        let extra_style = style.unwrap_or("");
+        let item_body_css = format!("{}{}", theme_css, extra_style);
+        let badge_body_css = format!("background:{};color:{};", eff_accent, badge_text_color);
+
+        let js = format!(
+            r#"(() => {{
+                {boot}
+                const state = ensureOverlay();
+                const pk = {pos_key};
+                let stack = state.toasts[pk];
+                if (!stack || !stack.isConnected) {{
+                    stack = document.createElement('div');
+                    stack.className = 'bd-stk bd-stk-' + pk;
+                    state.shadow.appendChild(stack);
+                    state.toasts[pk] = stack;
+                }}
+                const id = ++state.seq;
+                const tCls = 'bd-t-' + id;
+                const bCls = 'bd-tb-' + id;
+                state.setRule(tCls, '.' + tCls + '{{' + {item_css} + '}}');
+                const item = document.createElement('div');
+                item.className = 'bd-toast ' + tCls;
+                const iconTxt = {icon};
+                if (iconTxt !== '') {{
+                    state.setRule(bCls, '.' + bCls + '{{' + {badge_css} + '}}');
+                    const badge = document.createElement('span');
+                    badge.className = 'bd-badge ' + bCls;
+                    badge.textContent = iconTxt;
+                    item.appendChild(badge);
+                }}
+                const text = document.createElement('span');
+                text.textContent = {msg};
+                item.appendChild(text);
+                stack.appendChild(item);
+                const dur = {duration_ms};
+                if (dur > 0) {{
+                    setTimeout(() => {{
+                        try {{
+                            item.classList.add('bd-fade');
+                            setTimeout(() => {{
+                                try {{
+                                    item.remove();
+                                    state.delRule(tCls);
+                                    state.delRule(bCls);
+                                }} catch (_) {{}}
+                            }}, 200);
+                        }} catch (_) {{}}
+                    }}, dur);
+                }}
+                return true;
+            }})()"#,
+            boot = Self::overlay_boot_js(),
+            pos_key = js_str(pos_key),
+            item_css = js_str(&item_body_css),
+            badge_css = js_str(&badge_body_css),
+            icon = js_str(eff_icon),
+            msg = js_str(message),
+            duration_ms = duration_ms,
+        );
+        let _ = self.evaluate_in_world(&js, true, Some("__bd_overlay")).await?;
+        Ok(())
+    }
+
+    /// Clears active visual overlays (`mode`: `"all"`, `"cdp"`, or `"shadow"`).
+    /// Cleanly disables CDP `Overlay` domain, removes scroll/resize listeners, and removes the Closed `#shadow-root` host node.
+    pub async fn clear_overlay(&self, mode: &str) -> DriverResult<()> {
+        let m = mode.trim().to_ascii_lowercase();
+        if m != "all" && m != "cdp" && m != "shadow" {
+            return Err(DriverError::InvalidInput(format!(
+                "mode không hợp lệ '{}'; chỉ hỗ trợ 'all', 'cdp', hoặc 'shadow'",
+                mode
+            )));
+        }
+        if m == "all" || m == "cdp" {
+            self.overlay_gen.fetch_add(1, Ordering::SeqCst);
+            if self.overlay_enabled.swap(false, Ordering::SeqCst) {
+                let _ = self.cdp.call("Overlay.hideHighlight", json!({})).await;
+                let _ = self.cdp.call("Overlay.disable", json!({})).await;
+            }
+        }
+        if m == "all" || m == "shadow" {
+            let js = r#"(() => {
+                const state = globalThis.__bdOverlay;
+                if (state && typeof state.destroy === 'function') {
+                    state.destroy();
+                } else if (state && state.host) {
+                    try { state.host.remove(); } catch (_) {}
+                }
+                globalThis.__bdOverlay = null;
+                return true;
+            })()"#;
+            let _ = self.evaluate_in_world(js, true, Some("__bd_overlay")).await;
+        }
+        Ok(())
     }
 
     /// Executes a real in-browser `fetch()` using Chromium's native TLS stack, HTTP/2, and cookie jar.

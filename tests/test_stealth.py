@@ -235,3 +235,291 @@ def test_stealth_hide_window_win32_headful_visible_and_screenshots(server_url: s
         assert len(titles) == 2 and all(titles)
 
     asyncio.run(_run())
+
+
+def test_stealth_isolated_init_script_and_visual_overlays_level1_and_level2(server_url: str) -> None:
+    """Verifies:
+    - Level 1: `add_init_script(..., isolated=True, world_name=...)` runs before page scripts inside
+      an isolated V8 world (invisible to Main World), shares state with `evaluate(..., world_name=...)`,
+      and `highlight(..., mode="shadow")` + `draw_hud(...)` mount inside a Closed `#shadow-root`
+      with `pointer-events: none` and clean removal via `clear_overlay("shadow")`.
+    - Level 2: `highlight(..., mode="cdp")` highlights both selectors (including Closed Shadow DOM)
+      and `(x, y, width, height)` rects with **zero DOM mutations** (`MutationObserver` count == 0),
+      and cleans up via `clear_overlay("cdp")`.
+    """
+
+    async def _run() -> None:
+        async with await best_driver.start(headless=True, stealth="standard") as browser:
+            tab = await browser.main_tab()
+            # Level 1 Foundation: isolated init script persists across navigations in named world
+            script_id = await tab.add_init_script(
+                "globalThis.__isoInitToken = 'stealth_world_ok';",
+                isolated=True,
+                world_name="my_stealth_world",
+            )
+            assert isinstance(script_id, str) and len(script_id) > 0
+
+            await tab.get(server_url + "/", wait_until="load")
+
+            # Main World MUST NOT see the isolated world variable
+            assert await tab.evaluate("typeof window.__isoInitToken") == "undefined"
+            # Matching named isolated world DOES see it
+            assert (
+                await tab.evaluate("globalThis.__isoInitToken", isolated=True, world_name="my_stealth_world")
+                == "stealth_world_ok"
+            )
+
+            # Set up a DOM MutationObserver + visible target button + Closed Shadow DOM target
+            await tab.evaluate("""(() => {
+                const btn = document.createElement('button');
+                btn.id = 'hl-btn';
+                btn.textContent = 'Target Button';
+                btn.style.cssText = 'position:fixed;left:40px;top:40px;width:160px;height:40px;';
+                document.body.appendChild(btn);
+
+                const shHost = document.createElement('div');
+                shHost.id = 'closed-hl-host';
+                const sh = shHost.attachShadow({ mode: 'closed' });
+                const inner = document.createElement('button');
+                inner.id = 'closed-hl-btn';
+                inner.textContent = 'Inside Closed Shadow';
+                inner.style.cssText = 'position:fixed;left:40px;top:110px;width:180px;height:36px;';
+                sh.appendChild(inner);
+                document.body.appendChild(shHost);
+
+                window.__domMutations = 0;
+                const mo = new MutationObserver((list) => { window.__domMutations += list.length; });
+                mo.observe(document.documentElement, { childList: true, subtree: true, attributes: true });
+            })()""")
+
+            # ── Level 2: CDP Overlay (ZERO DOM nodes, ZERO JS) ──
+            await tab.highlight("#hl-btn", mode="cdp", color="#38bdf844", outline_color="#38bdf8")
+            await tab.highlight("#closed-hl-btn", mode="cdp")  # pierces Closed Shadow DOM!
+            await tab.highlight((20, 20, 220, 80), mode="cdp", color="rgba(52,211,153,0.25)")
+            await tab.highlight({"x": 30, "y": 30, "width": 100, "height": 50}, mode="cdp", duration_ms=120)
+            await tab.sleep(0.18)
+            assert await tab.evaluate("window.__domMutations") == 0
+            await tab.clear_overlay("cdp")
+            assert await tab.evaluate("window.__domMutations") == 0
+
+            # ── Level 1: Isolated World + Closed `#shadow-root` (60fps smooth, rich HUD & labels) ──
+            before_children = await tab.evaluate("document.documentElement.children.length")
+            await tab.highlight(
+                "#hl-btn",
+                mode="shadow",
+                label="CLICK TARGET",
+                color="rgba(56,189,248,0.25)",
+                outline_color="#38bdf8",
+            )
+            await tab.highlight((240, 40, 140, 40), mode="shadow", label="RECT BOX", duration_ms=100)
+            await tab.draw_hud("RUNNING: 2 tasks", position="top-right")
+            await tab.draw_hud(
+                "<b>HTML</b> HUD",
+                html=True,
+                position="bottom-left",
+                theme="glass",
+                accent="#34d399",
+                style={"font-size": "15px"},
+            )
+            await tab.toast("Step 1 ok", level="info", theme="dark", duration_ms=0, position="bottom-right")
+            await tab.toast("Login done", level="success", theme="light", duration_ms=150, position="bottom-right")
+            await tab.toast("Rate limit", level="warn", theme="glass", duration_ms=0, position="bottom-right")
+            await tab.toast("Minimal note", level="info", theme="minimal", icon="", duration_ms=0, position="bottom-right")
+            await tab.toast(
+                "Neon custom",
+                level="error",
+                theme="neon",
+                accent="#a855f7",
+                icon="★",
+                style={"border-radius": "14px", "letter-spacing": "0.5px"},
+                duration_ms=0,
+                position="bottom-right",
+            )
+
+            # Verify stacked toasts & themed HUD computed styles via adoptedStyleSheets (no inline style attributes)
+            toast_count_before = await tab.evaluate(
+                "globalThis.__bdOverlay.toasts.br.children.length",
+                isolated=True,
+                world_name="__bd_overlay",
+            )
+            assert toast_count_before == 5
+            style_check = await tab.evaluate(
+                """(() => {
+                    const lastToast = globalThis.__bdOverlay.toasts.br.lastElementChild;
+                    const hud = globalThis.__bdOverlay.hud;
+                    return {
+                        toastRadius: getComputedStyle(lastToast).borderTopLeftRadius,
+                        toastInlineStyle: lastToast.getAttribute('style'),
+                        hudFontSize: getComputedStyle(hud).fontSize,
+                        hudInlineStyle: hud.getAttribute('style'),
+                    };
+                })()""",
+                isolated=True,
+                world_name="__bd_overlay",
+            )
+            assert style_check["toastRadius"] == "14px"
+            assert style_check["toastInlineStyle"] is None
+            assert style_check["hudFontSize"] == "15px"
+            assert style_check["hudInlineStyle"] is None
+            await tab.sleep(0.45)
+            toast_count_after = await tab.evaluate(
+                "globalThis.__bdOverlay.toasts.br.children.length",
+                isolated=True,
+                world_name="__bd_overlay",
+            )
+            assert toast_count_after == 4
+
+            # Verify host is opaque Closed Shadow DOM (host.shadowRoot === null in Main World),
+            # has zero attributes (no id/class/style fingerprint), and pointer-events pass straight through to #hl-btn!
+            probe = await tab.evaluate("""(() => {
+                const kids = Array.from(document.documentElement.children);
+                const host = kids[kids.length - 1];
+                const hit = document.elementFromPoint(80, 60);
+                return {
+                    count: kids.length,
+                    shadowRoot: host.shadowRoot,
+                    id: host.id,
+                    cls: host.className,
+                    attrCount: host.attributes.length,
+                    styleAttr: host.getAttribute('style'),
+                    hitId: hit ? hit.id : null,
+                    mainWorldLeak: typeof window.__bdOverlay,
+                };
+            })()""")
+            assert probe["count"] == before_children + 1
+            assert probe["shadowRoot"] is None
+            assert probe["id"] == "" and probe["cls"] == ""
+            assert probe["attrCount"] == 0 and probe["styleAttr"] is None
+            assert probe["hitId"] == "hl-btn"
+            assert probe["mainWorldLeak"] == "undefined"
+
+            # Verify clean removal leaves zero leftover DOM nodes
+            await tab.clear_overlay("shadow")
+            after_children = await tab.evaluate("document.documentElement.children.length")
+            assert after_children == before_children
+
+            # ── Strict CSP (`style-src 'none'`) + Live Scroll Tracking verification ──
+            await tab.get(server_url + "/strict-csp", wait_until="load")
+            await tab.highlight(
+                "#scroll-target",
+                mode="shadow",
+                label="TRACKED",
+                outline_color="#38bdf8",
+            )
+            await tab.draw_hud(
+                "<span id='csp-span' style='color: rgb(52, 211, 153); font-weight: 700;'>CSP SAFE HUD</span>",
+                html=True,
+                theme="neon",
+                accent="#34d399",
+                style={"font-size": "16px"},
+                position="top-right",
+            )
+            await tab.toast(
+                "CSP SAFE TOAST",
+                theme="light",
+                style={"border-radius": "10px"},
+                duration_ms=0,
+                position="bottom-right",
+            )
+
+            before_scroll = await tab.evaluate(
+                """(() => {
+                    const el = document.getElementById('scroll-target');
+                    const box = globalThis.__bdOverlay.layer.firstElementChild;
+                    const hud = globalThis.__bdOverlay.hud;
+                    const span = hud.querySelector('#csp-span');
+                    const toast = globalThis.__bdOverlay.toasts.br.firstElementChild;
+                    return {
+                        elTop: el.getBoundingClientRect().top,
+                        elWidth: el.getBoundingClientRect().width,
+                        boxTop: box.getBoundingClientRect().top,
+                        boxWidth: box.getBoundingClientRect().width,
+                        boxBorder: getComputedStyle(box).borderTopWidth,
+                        hudFont: getComputedStyle(hud).fontSize,
+                        spanColor: span ? getComputedStyle(span).color : null,
+                        spanInlineStyle: span ? span.getAttribute('style') : 'missing',
+                        toastRadius: getComputedStyle(toast).borderTopLeftRadius,
+                        trackerCount: globalThis.__bdOverlay.trackers.size,
+                    };
+                })()""",
+                isolated=True,
+                world_name="__bd_overlay",
+            )
+            assert abs(before_scroll["boxTop"] - before_scroll["elTop"]) <= 2.0, before_scroll
+            assert abs(before_scroll["boxWidth"] - before_scroll["elWidth"]) <= 2.0, before_scroll
+            assert before_scroll["boxBorder"] == "2px", before_scroll
+            assert before_scroll["hudFont"] == "16px", before_scroll
+            assert before_scroll["spanColor"] == "rgb(52, 211, 153)", before_scroll
+            assert before_scroll["spanInlineStyle"] is None, before_scroll
+            assert before_scroll["toastRadius"] == "10px", before_scroll
+            assert before_scroll["trackerCount"] == 1, before_scroll
+
+            # Trigger layout shift + element resize WITHOUT scrolling (verifies ResizeObserver tracking)
+            await tab.evaluate("""(() => {
+                const sp = document.getElementById('spacer-top');
+                for (let i = 0; i < 6; i++) sp.appendChild(document.createElement('br'));
+                document.getElementById('scroll-target').textContent = 'Much Wider Scroll Target Button Label';
+            })()""")
+            await tab.sleep(0.15)
+            after_resize = await tab.evaluate(
+                """(() => {
+                    const el = document.getElementById('scroll-target');
+                    const box = globalThis.__bdOverlay.layer.firstElementChild;
+                    return {
+                        elTop: el.getBoundingClientRect().top,
+                        elWidth: el.getBoundingClientRect().width,
+                        boxTop: box.getBoundingClientRect().top,
+                        boxWidth: box.getBoundingClientRect().width,
+                    };
+                })()""",
+                isolated=True,
+                world_name="__bd_overlay",
+            )
+            assert after_resize["elTop"] > before_scroll["elTop"] + 40, (before_scroll, after_resize)
+            assert after_resize["elWidth"] > before_scroll["elWidth"] + 40, (before_scroll, after_resize)
+            assert abs(after_resize["boxTop"] - after_resize["elTop"]) <= 2.0, after_resize
+            assert abs(after_resize["boxWidth"] - after_resize["elWidth"]) <= 2.0, after_resize
+
+            # Scroll page by 200px and verify shadow highlight tracks `#scroll-target` live
+            await tab.evaluate("window.scrollTo(0, 200)")
+            await tab.sleep(0.15)
+            after_scroll = await tab.evaluate(
+                """(() => {
+                    const el = document.getElementById('scroll-target');
+                    const box = globalThis.__bdOverlay.layer.firstElementChild;
+                    return {
+                        scrollY: window.scrollY,
+                        elTop: el.getBoundingClientRect().top,
+                        boxTop: box.getBoundingClientRect().top,
+                    };
+                })()""",
+                isolated=True,
+                world_name="__bd_overlay",
+            )
+            assert after_scroll["scrollY"] >= 150, after_scroll
+            assert abs(after_scroll["boxTop"] - after_scroll["elTop"]) <= 2.0, after_scroll
+            assert abs((after_resize["boxTop"] - after_scroll["boxTop"]) - after_scroll["scrollY"]) <= 3.0, (
+                after_resize,
+                after_scroll,
+            )
+
+            await tab.clear_overlay("shadow")
+            assert await tab.evaluate("globalThis.__bdOverlay === null", isolated=True, world_name="__bd_overlay") is True
+
+            # Invalid mode / level / position / theme / style raise ValueError
+            with pytest.raises(ValueError):
+                await tab.highlight("#scroll-target", mode="invalid")  # type: ignore[arg-type]
+            with pytest.raises(ValueError):
+                await tab.draw_hud("x", position="center")  # type: ignore[arg-type]
+            with pytest.raises(ValueError):
+                await tab.draw_hud("x", theme="retro")  # type: ignore[arg-type]
+            with pytest.raises(ValueError):
+                await tab.draw_hud("x", style=123)  # type: ignore[arg-type]
+            with pytest.raises(ValueError):
+                await tab.toast("x", level="fatal")  # type: ignore[arg-type]
+            with pytest.raises(ValueError):
+                await tab.toast("x", position="center")  # type: ignore[arg-type]
+            with pytest.raises(ValueError):
+                await tab.toast("x", theme="retro")  # type: ignore[arg-type]
+
+    asyncio.run(_run())

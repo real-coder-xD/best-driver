@@ -2,6 +2,19 @@
 
 All notable changes to `best-driver` are documented in this file.
 
+## [0.5.6] - 2026-12-23
+
+### Added
+- **Isolated World `add_init_script()` & Named World Sharing (`src/tab.rs`, `src/lib.rs`, `python/best_driver/__init__.pyi`)**:
+  - Added `isolated: bool = False` and `world_name: Optional[str] = None` to `Tab.add_init_script()`, `BrowserContext.add_init_script()`, and `Tab.evaluate()`, enabling persistent isolated V8 world scripts across navigations (`worldName`, defaulting to `"__bd_iso"`) with shared isolated-world state and zero Main World exposure.
+- **Stealth Visual Overlays: `highlight()`, `draw_hud()`, `toast()`, `clear_overlay()` (`src/tab.rs`, `src/lib.rs`, `python/best_driver/__init__.pyi`)**:
+  - Added `Tab.highlight(target, *, mode="cdp"|"shadow", color=None, outline_color=None, label=None, duration_ms=0)` supporting Smart Locator selectors (piercing Closed Shadow DOM) or `(x, y, width, height)` rects across two modes: Level 2 zero-DOM/zero-JS native CDP `Overlay` (`mode="cdp"`) and Level 1 60fps Closed `#shadow-root` overlays inside an isolated V8 world with live scroll/resize tracking (`mode="shadow"`).
+  - Added `Tab.draw_hud()` and stacked auto-dismissing `Tab.toast()` (`level`: `"info"`/`"success"`/`"warn"`/`"error"`, `position`: `"top-right"`/`"top-left"`/`"bottom-right"`/`"bottom-left"`, `theme`: `"dark"`/`"light"`/`"glass"`/`"minimal"`/`"neon"`, plus custom `accent`, `icon`, and CSS `str | dict[str, str]` `style`), rendered via `shadow.adoptedStyleSheets` (strict-CSP `style-src 'none'` safe, zero inline `style` attributes, `pointer-events: none`, opaque `shadowRoot === null`).
+  - Added `Tab.clear_overlay(mode="all"|"cdp"|"shadow")` to disable CDP `Overlay` and/or remove the Closed Shadow host.
+- **Docs, Banner & E2E Coverage (`README.md`, `docs/GUIDE.md`, `docs/assets/banner.jpg`, `tests/conftest.py`, `tests/test_stealth.py`)**:
+  - Updated `README.md`, `docs/GUIDE.md` (Section 4.3–4.4), and `docs/assets/banner.jpg` to `v0.5.6`.
+  - Added strict-CSP (`default-src 'self'; style-src 'none';`) test fixture and `test_stealth_isolated_init_script_and_visual_overlays_level1_and_level2` E2E test.
+
 ## [0.5.5] - 2026-12-22
 
 ### Fixed

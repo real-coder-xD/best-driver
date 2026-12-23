@@ -31,10 +31,11 @@ Practical deep-dive guide for advanced production patterns in `best-driver`:
   - [3.3 Tiling Multiple Windows Side-by-Side (`new_window=True` + `set_window_bounds()`)](#33-tiling-multiple-windows-side-by-side-new_windowtrue--set_window_bounds)
   - [3.4 How OS Locks, Lease Refcounting & Crash Safety Work](#34-how-os-locks-lease-refcounting--crash-safety-work)
   - [3.5 `keep_open=True` Handoff, Rules & Pitfalls](#35-keep_opentrue-handoff-rules--pitfalls)
-- [4. Invisible Real Headful Mode (`hide_window=True`) & Isolated World (`isolated=True`)](#4-invisible-real-headful-mode-hide_windowtrue--isolated-world-isolatedtrue)
+- [4. Invisible Real Headful Mode (`hide_window=True`), Isolated World & Visual Overlays](#4-invisible-real-headful-mode-hide_windowtrue-isolated-world--visual-overlays)
   - [4.1 `headless=True` vs. `hide_window=True` Decision Matrix](#41-headlesstrue-vs-hide_windowtrue-decision-matrix)
   - [4.2 Usage with `start()`, `BrowserPool`, and Shared Profiles](#42-usage-with-start-browserpool-and-shared-profiles)
-  - [4.3 Bypassing Main-World JS Traps (`tab.evaluate(..., isolated=True)`)](#43-bypassing-main-world-js-traps-tabevaluate-isolatedtrue)
+  - [4.3 Stealth Isolated World JS (`evaluate` & `add_init_script` with `isolated=True`)](#43-stealth-isolated-world-js-evaluate--add_init_script-with-isolatedtrue)
+  - [4.4 Drawing on Pages: Level 1 (`mode="shadow"` / `draw_hud`) vs. Level 2 (`mode="cdp"`)](#44-drawing-on-pages-level-1-modeshadow--draw_hud-vs-level-2-modecdp)
 - [5. Hybrid Browser → `http_tls` Session Handoff (`tab.tls_session()`)](#5-hybrid-browser--http_tls-session-handoff-tabtls_session)
   - [5.1 Browser Login / Challenge Once → Burst API Calls at 200–350 req/s](#51-browser-login--challenge-once--burst-api-calls-at-200350-reqs)
   - [5.2 Bi-Directional Cookie Sync & JA4 Parity Notes](#52-bi-directional-cookie-sync--ja4-parity-notes)
@@ -484,7 +485,7 @@ async with await best_driver.start(
 
 ---
 
-## 4. Invisible Real Headful Mode (`hide_window=True`) & Isolated World (`isolated=True`)
+## 4. Invisible Real Headful Mode (`hide_window=True`), Isolated World & Visual Overlays
 
 ### 4.1 `headless=True` vs. `hide_window=True` Decision Matrix
 
@@ -541,18 +542,177 @@ if __name__ == "__main__":
 
 ---
 
-### 4.3 Bypassing Main-World JS Traps (`tab.evaluate(..., isolated=True)`)
+### 4.3 Stealth Isolated World JS (`evaluate` & `add_init_script` with `isolated=True`)
 
-Anti-bot detectors (such as Rebrowser's `mainWorldExecution` check) can monkey-patch main-world DOM prototypes (like `document.getElementsByClassName`) to detect automation scripts calling `Runtime.evaluate`. Pass `isolated=True` to execute JavaScript in a dedicated stealth CDP isolated world (`Page.createIsolatedWorld`, zero `Runtime.enable`) that reads the live DOM without touching main-world JS globals:
+Chromium can run two completely separate V8 JavaScript worlds against the **same live DOM**:
+- **Main World (`isolated=False`)**: the page's own JS environment (`window`, React/Vue globals, and anti-bot monkey-patch traps such as Rebrowser's `mainWorldExecution` detector).
+- **Isolated World (`isolated=True`)**: a private V8 world created via `Page.createIsolatedWorld` / `Page.addScriptToEvaluateOnNewDocument(worldName=...)` (zero `Runtime.enable`). It reads and manipulates the live DOM while completely invisible to Main World globals, prototype checks, and call-stack traps.
+
+Use a shared `world_name` when you want `add_init_script(..., isolated=True)` (which runs automatically before page scripts on every navigation) to share private state with later `tab.evaluate(..., isolated=True, world_name=...)` calls:
 
 ```python
-# Default (isolated=False): accesses main-world globals such as `window.__NEXT_DATA__`
-state = await tab.evaluate("window.__NEXT_DATA__")
+import asyncio
+import best_driver
 
-# Isolated world (isolated=True): shares live DOM, completely invisible to main-world prototype traps
-items = await tab.evaluate(
-    "Array.from(document.querySelectorAll('a')).map(a => ({text: a.textContent, href: a.href}))",
-    isolated=True,
+
+async def main() -> None:
+    async with await best_driver.start(headless=True) as browser:
+        tab = await browser.main_tab()
+
+        # Runs before every page script inside private V8 world "bot_world"
+        # (also works on `BrowserContext`: `await ctx.add_init_script(..., isolated=True)`)
+        await tab.add_init_script(
+            "globalThis.__seen = []; document.addEventListener('DOMContentLoaded', () => globalThis.__seen.push(location.href));",
+            isolated=True,
+            world_name="bot_world",
+        )
+        await tab.get("https://example.com", wait_until="load")
+
+        # Main World cannot see `globalThis.__seen` at all -> "undefined"
+        print("Main world:", await tab.evaluate("typeof window.__seen"))
+
+        # Matching isolated world reads both live DOM and private state with zero traps triggered
+        data = await tab.evaluate(
+            "({ seen: globalThis.__seen, links: Array.from(document.querySelectorAll('a')).map(a => a.href) })",
+            isolated=True,
+            world_name="bot_world",
+        )
+        print("Isolated world:", data)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+> **Note on hooking Main World APIs (`window.fetch`, `JSON.parse`, `navigator`):** Any JS monkey-patch on Main World prototypes can be caught by cross-realm `iframe.contentWindow.Function.prototype.toString` checks. To inspect or rewrite network requests/responses invisibly, use Rust CDP **`tab.route()`** or **`adblock=...`** instead of hooking `window.fetch` in JS.
+
+---
+
+### 4.4 Drawing on Pages: Level 1 (`mode="shadow"` / `draw_hud`) vs. Level 2 (`mode="cdp"`)
+
+When you want to highlight target elements, draw bounding boxes, or display a live status HUD directly on the browser viewport at native 60fps (zero external-window lag), choose the mode that fits your stealth vs. visual needs:
+
+| Criteria | Level 1 — `mode="shadow"` & `draw_hud()` | Level 2 — `mode="cdp"` |
+| :--- | :--- | :--- |
+| **Mechanism** | Isolated V8 world (`__bd_overlay`) + opaque Closed `#shadow-root` on `document.documentElement` | Chromium native CDP `Overlay.highlightNode` / `Overlay.highlightRect` |
+| **DOM Mutations (`MutationObserver`)** | 1 empty anonymous `<div>` host (`host.shadowRoot === null`, no `id`/`class`) | **0 DOM nodes, 0 DOM mutations, 0 JS** |
+| **Main World JS / Prototype Leak** | **Zero** (`window.__bdOverlay === undefined`, zero prototype patches) | **Zero** |
+| **Strict CSP (`style-src 'none'`)** | **Yes** (`shadow.adoptedStyleSheets`, zero inline `style` attributes — even inline `style="..."` inside `draw_hud(html=True)` is auto-migrated before mount) | **Yes** (browser compositor, no CSS/DOM) |
+| **Live Scroll / Layout Tracking** | **Yes** (`rAF`-throttled `scroll`/`resize` + `ResizeObserver` on target & document — 0% CPU when idle) | **Yes** (native compositor tracks node) |
+| **Click / Hover Pass-Through** | Yes (`pointer-events: none`; `elementFromPoint` hits underlying page elements) | Yes (rendered by browser compositor above DOM) |
+| **Multiple Simultaneous Boxes** | **Yes** (stack as many highlights as needed) | Single active highlight at a time (Chrome CDP behavior) |
+| **Custom Labels & Floating HUD** | **Yes** (`label="TARGET"`, `draw_hud()` text or rich HTML in any corner) | Native Chrome element info tooltip (on selector highlight) |
+| **Closed `#shadow-root` Target Support** | **Yes** (Smart Locator resolves elements inside Closed Shadow DOM) | **Yes** (`Overlay.highlightNode` via pierced `backendNodeId`) |
+| **Best For** | Rich live HUDs, multi-box visual debugging, labeled targets | Strictest DOM-integrity pages where even 1 host node must not touch DOM |
+
+#### Complete Example: Switching Between Level 2 (`cdp`) and Level 1 (`shadow` + `draw_hud`)
+
+```python
+import asyncio
+import best_driver
+
+
+async def main() -> None:
+    async with await best_driver.start(headless=False) as browser:
+        tab = await browser.get("https://example.com", wait_until="load")
+
+        # ── Level 2: Zero-DOM CDP Overlay (`mode="cdp"`) ──
+        # Highlight any Smart Locator (CSS, XPath, text:, @attr — even inside Closed Shadow DOM)
+        await tab.highlight("h1", mode="cdp", color="#38bdf844", outline_color="#38bdf8")
+        await tab.sleep(1.0)
+
+        # Or highlight a raw viewport rectangle (x, y, width, height) with auto-clear
+        await tab.highlight((20, 20, 320, 90), mode="cdp", color="rgba(52,211,153,0.25)", duration_ms=1200)
+        await tab.sleep(1.3)
+        await tab.clear_overlay("cdp")  # hides highlight and calls Overlay.disable cleanly
+
+        # ── Level 1: 60fps Isolated World + Closed Shadow DOM (`mode="shadow"` & `draw_hud`) ──
+        # Stack multiple labeled bounding boxes (click-through, opaque Closed Shadow DOM)
+        await tab.highlight("h1", mode="shadow", label="TITLE", outline_color="#38bdf8")
+        await tab.highlight("a", mode="shadow", label="NEXT LINK", color="#34d39933", outline_color="#34d399")
+        await tab.highlight({"x": 40, "y": 260, "width": 200, "height": 50}, mode="shadow", label="ZONE", duration_ms=1500)
+
+        # Floating HUD badge + stacked toasts (built-in themes: dark / light / glass / minimal / neon, or custom)
+        await tab.draw_hud("WORKER #1\nStatus: RUNNING", position="top-right")
+        await tab.toast("Login succeeded", level="success", theme="glass", duration_ms=2500, position="bottom-right")
+        await tab.toast("Rate limit hit, backing off 5s", level="warn", theme="neon", duration_ms=2500, position="bottom-right")
+        await tab.toast(
+            "Custom brand alert",
+            theme="light",
+            accent="#a855f7",
+            icon="★",
+            style={"border-radius": "14px", "font-size": "13px"},
+            position="bottom-right",
+        )
+        await tab.sleep(1.0)
+        await tab.draw_hud(
+            "<span style='color:#34d399'>● DONE</span> · 12 items scraped",
+            html=True,
+            position="bottom-left",
+            style="border-color:#34d399;",
+        )
+        await tab.sleep(1.5)
+
+        # Clean restore: removes Closed Shadow host (and disables CDP Overlay if active)
+        await tab.clear_overlay("all")  # or "shadow" / "cdp"
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+**Supported color formats** for `color` and `outline_color`: `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb(r,g,b)`, and `rgba(r,g,b,a)`.
+
+#### Customizing `toast()` & `draw_hud()` Themes, Colors & Sizes
+
+Both `tab.toast(...)` and `tab.draw_hud(...)` render through **`shadow.adoptedStyleSheets`** (zero inline `style` attributes — works even under strict `Content-Security-Policy: style-src 'none'`), share **5 built-in themes**, and accept custom `accent` and CSS `style` (`str` or `dict[str, str]`) to control exact colors, font size, padding, width, and border radius (`toast()` also accepts `icon`, or `""` to hide the badge):
+
+| Theme | Visual Style |
+| :--- | :--- |
+| **`"dark"`** *(default)* | Deep slate (`rgba(15,23,42,0.92)`), crisp accent border + left bar, subtle shadow. |
+| **`"light"`** | Clean white card (`rgba(255,255,255,0.97)`), dark slate text, soft elevation shadow. |
+| **`"glass"`** | Frosted translucent glass (`backdrop-filter: blur(12px)`), subtle bright border. |
+| **`"minimal"`** | Compact flat dark pill (`padding: 6px 10px`, no heavy drop shadow). |
+| **`"neon"`** | High-contrast dark card with glowing neon border & text matching `level` or `accent`. |
+
+Default level colors (`level`): `"info"` (`#38bdf8`), `"success"` (`#34d399`), `"warn"` (`#fbbf24`), `"error"` (`#f87171`).
+
+```python
+# Full color & size customization on tab.toast(...)
+await tab.toast(
+    "Worker #1 · Processing batch 3/10",
+    theme="dark",
+    accent="#22c55e",              # overrides left bar, border, and icon badge color
+    icon="⚡",                      # custom badge glyph (or "" to hide icon)
+    style={
+        "background": "linear-gradient(135deg, #1e1b4b, #0f172a)",
+        "color": "#f8fafc",
+        "font-size": "15px",       # text size
+        "padding": "12px 18px",    # box padding
+        "min-width": "280px",      # minimum width
+        "max-width": "520px",      # maximum width
+        "border-radius": "12px",
+    },
+    duration_ms=4000,              # 0 = stay until tab.clear_overlay()
+    position="bottom-right",       # "top-right" | "top-left" | "bottom-right" | "bottom-left"
+)
+
+# Custom theme, accent, color & size on tab.draw_hud(...) (CSS str or dict)
+await tab.draw_hud(
+    "LIVE MONITOR · 42 req/s",
+    position="top-left",
+    theme="glass",
+    accent="#34d399",
+    style={"font-size": "14px", "padding": "10px 16px", "max-width": "480px"},
+)
+
+# Custom color & dimensions on tab.highlight(...)
+await tab.highlight(
+    (50, 80, 400, 120),            # (x, y, width, height) in viewport pixels
+    mode="shadow",                 # or "cdp" for zero-DOM overlay
+    color="#f43f5e33",             # translucent fill (#rrggbbaa or rgba(...))
+    outline_color="#f43f5e",       # border & label color
+    label="TARGET ZONE",
 )
 ```
 
@@ -734,6 +894,17 @@ Beyond `BrowserPool` (recommended for most workloads), `best-driver`'s Rust core
 | `url` | `"about:blank"` | Initial URL to open (evasion and adblock are armed before navigation). |
 | `new_window` | `False` | When `True`, opens an independent OS window (`Target.createTarget` `newWindow: true`) sharing this browser/context's live profile. |
 | `width` / `height` | `None` | Optional initial window dimensions in pixels (applied when `> 0`). |
+
+### Isolated World & Visual Overlays (`Tab`)
+
+| Method | Signature | Description |
+| :--- | :--- | :--- |
+| `tab.evaluate(...)` | `(expression, isolated=False, world_name=None)` | Evaluates JS (`isolated=True` or `world_name` runs inside a stealth V8 isolated world). |
+| `tab.add_init_script(...)` | `(script, isolated=False, world_name=None)` | Injects script on every navigation (`isolated=True` runs inside private `worldName`, default `"__bd_iso"`). Also supported on `BrowserContext`. |
+| `tab.highlight(...)` | `(target, *, mode="cdp", color=None, outline_color=None, label=None, duration_ms=0)` | Highlights a Smart Locator `str` (piercing Closed Shadow DOM) or rect `(x, y, w, h)` / `{x, y, width, height}` via Level 2 zero-DOM CDP (`"cdp"`) or Level 1 60fps Closed Shadow DOM (`"shadow"`). |
+| `tab.draw_hud(...)` | `(content, *, html=False, position="top-right", theme="dark", accent=None, style=None)` | Draws or updates a strict-CSP-safe (`adoptedStyleSheets`) floating HUD badge/panel inside Closed Shadow DOM (`theme`: `"dark"`/`"light"`/`"glass"`/`"minimal"`/`"neon"`, custom `accent`, CSS `str` or `dict` `style`). |
+| `tab.toast(...)` | `(message, *, level="info", duration_ms=3000, position="top-right", theme="dark", accent=None, icon=None, style=None)` | Shows a stacked, auto-dismissing toast notification inside Closed Shadow DOM (`level`: `"info"`/`"success"`/`"warn"`/`"error"`, `theme`: `"dark"`/`"light"`/`"glass"`/`"minimal"`/`"neon"`, custom `accent`, `icon`, CSS `str` or `dict` `style`). |
+| `tab.clear_overlay(...)` | `(mode="all")` | Clears `"cdp"` (calls `Overlay.hideHighlight` + `Overlay.disable`), `"shadow"` (removes Closed Shadow host), or `"all"`. |
 
 ### `BrowserPool(...)` / `run_parallel(items, fn, ...)`
 

@@ -973,9 +973,13 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-### Isolated World JS Evaluation (`evaluate(..., isolated=True)`)
+### Isolated World Injection & Visual Overlays (`isolated=True`, `highlight`, `draw_hud`)
 
-Anti-bot scripts (such as Rebrowser's `mainWorldExecution` detector) sometimes monkey-patch main-world DOM methods (e.g. `document.getElementsByClassName`) to catch automation scripts calling `Runtime.evaluate`. Pass `isolated=True` to execute your JavaScript inside a dedicated stealth CDP isolated world (`Page.createIsolatedWorld`, zero `Runtime.enable`) that reads the live DOM without touching main-world globals or triggering page-level traps:
+Anti-bot scripts (such as Rebrowser's `mainWorldExecution` detector) sometimes monkey-patch main-world DOM methods (e.g. `document.getElementsByClassName`) to catch automation scripts calling `Runtime.evaluate`. Pass `isolated=True` to `tab.evaluate(...)` or `tab.add_init_script(...)` to execute JavaScript inside a dedicated stealth CDP isolated world (`Page.createIsolatedWorld` / `worldName`, zero `Runtime.enable`) that reads the live DOM without touching main-world globals or triggering page-level traps.
+
+For visual debugging / HUD overlays without laggy external windows, `Tab` provides two selectable stealth drawing modes:
+- **`mode="cdp"` (Zero DOM / Zero JS):** native Chromium `Overlay.highlightNode` / `Overlay.highlightRect` — zero `MutationObserver` hits, pierces Closed `#shadow-root`.
+- **`mode="shadow"` (Isolated World + Closed `#shadow-root`):** smooth 60fps labels, multi-box highlights with live scroll/resize tracking, themed `draw_hud()` panels, and stacked `toast()` notifications rendered via `shadow.adoptedStyleSheets` (strict-CSP `style-src 'none'` safe, zero inline `style` attributes, opaque `shadowRoot === null`, `pointer-events: none`, zero Main World touch).
 
 ```python
 import asyncio
@@ -983,18 +987,30 @@ import best_driver
 
 
 async def main() -> None:
-    async with await best_driver.start(headless=True) as browser:
-        tab = await browser.get("https://example.com", wait_until="load")
+    async with await best_driver.start(headless=False) as browser:
+        tab = await browser.main_tab()
 
-        # Main world (default): sees page JS globals (e.g. window.__INITIAL_STATE__)
-        title = await tab.evaluate("document.title")
+        # Isolated init script persists across navigations inside a private V8 world
+        await tab.add_init_script("globalThis.__botReady = true;", isolated=True, world_name="bot")
+        await tab.get("https://example.com", wait_until="load")
 
-        # Isolated world: shares the live DOM, completely insulated from main-world JS traps
+        # Isolated world evaluate: shares live DOM, insulated from main-world JS traps
         links = await tab.evaluate(
             "Array.from(document.querySelectorAll('a')).map(a => a.href)",
             isolated=True,
+            world_name="bot",
         )
-        print(title, links)
+        print(links)
+
+        # Level 2: Zero-DOM CDP highlight (selector or (x, y, width, height))
+        await tab.highlight("h1", mode="cdp", duration_ms=1500)
+
+        # Level 1: 60fps Closed Shadow DOM box + floating HUD + auto-dismissing toast
+        await tab.highlight("h1", mode="shadow", label="HEADING", outline_color="#38bdf8")
+        await tab.draw_hud("STATUS: RUNNING", position="top-right")
+        await tab.toast("Page ready", level="success", duration_ms=2500, position="bottom-right")
+        await tab.sleep(1.5)
+        await tab.clear_overlay()  # disables CDP Overlay & removes Closed Shadow host
 
 
 if __name__ == "__main__":
@@ -1151,7 +1167,7 @@ Safely removes stale `best_driver_profile_*` temporary directories (and optional
 | Member | Signature / Type | Description |
 | :--- | :--- | :--- |
 | `context_id`, `proxy` | `str` / `Optional[str]` (properties) | CDP `browserContextId` and optional per-context proxy URL. |
-| `add_init_script()` | `async (script: str) -> None` | Injects JavaScript before page load for all current and future tabs in this context. |
+| `add_init_script()` | `async (script, isolated=False, world_name=None) -> None` | Injects JavaScript before page load for all current and future tabs in this context (`isolated=True` runs in a stealth V8 isolated world). |
 | `main_tab()` / `new_tab()` / `tabs()` / `get()` | Same signatures as `Browser` | Opens and manages isolated tabs scoped strictly to this context. |
 | `close()` / `async with` | `async () -> None` | Disposes context via `Target.disposeBrowserContext`, wiping its tabs, cookies, and storage. |
 
@@ -1197,7 +1213,11 @@ Safely removes stale `best_driver_profile_*` temporary directories (and optional
 | :--- | :--- | :--- |
 | `target_id`, `session_id` | `str` (properties) | Target ID and flattened CDP `sessionId`. |
 | `frame_id`, `proxy`, `context_id` | `Optional[str]` (properties) | In-process iframe ID, inherited proxy URL, and owning `BrowserContext` ID. |
-| `add_init_script()` | `async (script: str) -> str` | Injects JS via `Page.addScriptToEvaluateOnNewDocument` before any page script executes. |
+| `add_init_script()` | `async (script, isolated=False, world_name=None) -> str` | Injects JS via `Page.addScriptToEvaluateOnNewDocument` before any page script executes (`isolated=True` executes inside a stealth V8 `worldName`). |
+| `highlight()` | `async (target, *, mode="cdp", color=None, outline_color=None, label=None, duration_ms=0) -> None` | Visually highlights a selector (piercing Closed Shadow DOM) or rect `(x, y, w, h)` using Level 2 zero-DOM CDP `Overlay` (`mode="cdp"`) or Level 1 60fps strict-CSP-safe (`adoptedStyleSheets`) Closed `#shadow-root` with live scroll tracking (`mode="shadow"`). |
+| `draw_hud()` | `async (content, *, html=False, position="top-right", theme="dark", accent=None, style=None) -> None` | Draws or updates a click-through floating HUD badge/panel inside an Isolated World + Closed `#shadow-root` (`adoptedStyleSheets`, 5 themes + custom `accent` & `style: str \| dict`, zero Main World touch). |
+| `toast()` | `async (message, *, level="info", duration_ms=3000, position="top-right", theme="dark", accent=None, icon=None, style=None) -> None` | Shows a stacked, auto-dismissing toast (`level`: `"info"`/`"success"`/`"warn"`/`"error"`; `theme`: `"dark"`/`"light"`/`"glass"`/`"minimal"`/`"neon"`; plus custom `accent`, `icon`, CSS `str` or `dict` `style`) inside Closed `#shadow-root` (`adoptedStyleSheets`, strict-CSP safe). |
+| `clear_overlay()` | `async (mode="all") -> None` | Clears active overlays (`"all"`, `"cdp"`, or `"shadow"`), disabling CDP `Overlay` and/or removing the Closed Shadow host. |
 | `fetch()` | `async (url, method="GET", headers=None, body=None, json=None, credentials="include") -> FetchResponse` | Executes a real in-browser `fetch()` over Chromium's native TLS stack and cookie jar. |
 | `fingerprint()` | `async () -> BrowserFingerprint` | Captures live `impersonate`, `user_agent`, `sec_ch_ua*`, `accept_language`, `headers`, `header_order`, and `proxy`. |
 | `storage_state()` / `load_storage_state()` | `async (path=None) -> StorageState` / `async (state_or_path) -> dict[str, int]` | Exports and restores context-scoped CDP cookies (`HttpOnly`) plus active-origin `localStorage` in Playwright / `http_tls` format. |
@@ -1227,7 +1247,7 @@ Safely removes stale `best_driver_profile_*` temporary directories (and optional
 #### Reading, Evaluation, and Smart Element Queries
 | Method | Signature | Description |
 | :--- | :--- | :--- |
-| `evaluate()` | `async (expression: str, isolated: bool = False) -> Any` | Evaluates JS (awaits Promises) and returns JSON-deserialized result (`isolated=True` runs in a stealth CDP isolated world immune to main-world monkey-patch traps). |
+| `evaluate()` | `async (expression: str, isolated: bool = False, world_name: Optional[str] = None) -> Any` | Evaluates JS (awaits Promises) and returns JSON-deserialized result (`isolated=True` or `world_name` runs in a stealth CDP isolated world immune to main-world monkey-patch traps). |
 | `content()` / `title()` / `url()` / `current_url()` | `async () -> str` | Outer HTML, document title, or current `window.location.href`. |
 | `ele()` / `eles()` | `async (query: str, timeout_ms: int = 10000) -> Optional[Element]` / `list[Element]` | Resolves one or all matching elements as native `Element` handles. |
 | `exists()` / `count()` | `async (selector: str) -> bool` / `int` | Checks presence or counts all matches across DOM and Shadow Roots. |

@@ -171,6 +171,9 @@ struct ProxyAuth {
     pass: String,
 }
 
+type InitScriptEntry = (String, bool, Option<String>);
+type RectF64 = (f64, f64, f64, f64);
+
 #[derive(Clone, Default)]
 struct ContextOptions {
     user_agent: Option<String>,
@@ -180,7 +183,7 @@ struct ContextOptions {
     locale: Option<String>,
     timezone: Option<String>,
     extra_headers: Option<Value>,
-    init_scripts: Arc<Mutex<Vec<String>>>,
+    init_scripts: Arc<Mutex<Vec<InitScriptEntry>>>,
     /// `None` = inherit browser adblock, `Some(None)` = force off, `Some(Some(cfg))` = custom config.
     adblock: Option<Option<AdblockConfig>>,
 }
@@ -204,8 +207,8 @@ impl ContextOptions {
             tab.set_extra_headers(hdrs.clone()).await?;
         }
         let scripts = self.init_scripts.lock().await.clone();
-        for src in scripts {
-            let _ = tab.add_init_script(&src).await;
+        for (src, isolated, world_name) in scripts {
+            let _ = tab.add_init_script(&src, isolated, world_name.as_deref()).await;
         }
         Ok(())
     }
@@ -1685,6 +1688,42 @@ impl PyElement {
 
 // ───────────────────────────── Tab ─────────────────────────────
 
+fn parse_style_arg(style: Option<&Bound<'_, PyAny>>) -> PyResult<Option<String>> {
+    let Some(obj) = style else {
+        return Ok(None);
+    };
+    if obj.is_none() {
+        return Ok(None);
+    }
+    if let Ok(s) = obj.extract::<String>() {
+        let trimmed = s.trim();
+        return Ok(if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        });
+    }
+    if let Ok(d) = obj.cast::<PyDict>() {
+        let mut css = String::new();
+        for (k, v) in d.iter() {
+            let ks: String = k.extract()?;
+            let vs: String = v.extract()?;
+            let kt = ks.trim();
+            let vt = vs.trim();
+            if !kt.is_empty() && !vt.is_empty() {
+                css.push_str(kt);
+                css.push(':');
+                css.push_str(vt);
+                css.push(';');
+            }
+        }
+        return Ok(if css.is_empty() { None } else { Some(css) });
+    }
+    Err(rt(DriverError::InvalidInput(
+        "style phải là chuỗi CSS (str) hoặc dict[str, str]".to_string(),
+    )))
+}
+
 #[pyclass(name = "Tab")]
 pub struct PyTab {
     inner: Arc<Tab>,
@@ -1726,8 +1765,137 @@ impl PyTab {
         self.inner.context_id().map(str::to_string)
     }
 
-    fn add_init_script<'py>(&self, py: Python<'py>, script: String) -> PyResult<Bound<'py, PyAny>> {
-        fut!(py, self.inner, |t| t.add_init_script(&script).await)
+    #[pyo3(signature = (script, isolated=false, world_name=None))]
+    fn add_init_script<'py>(
+        &self,
+        py: Python<'py>,
+        script: String,
+        isolated: bool,
+        world_name: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        fut!(py, self.inner, |t| {
+            t.add_init_script(&script, isolated, world_name.as_deref())
+                .await
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (target, *, mode="cdp".to_string(), color=None, outline_color=None, label=None, duration_ms=0))]
+    fn highlight<'py>(
+        &self,
+        py: Python<'py>,
+        target: &Bound<'py, PyAny>,
+        mode: String,
+        color: Option<String>,
+        outline_color: Option<String>,
+        label: Option<String>,
+        duration_ms: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let (selector, rect): (Option<String>, Option<RectF64>) =
+            if let Ok(s) = target.extract::<String>() {
+                (Some(s), None)
+            } else if let Ok((x, y, w, h)) = target.extract::<(f64, f64, f64, f64)>() {
+                (None, Some((x, y, w, h)))
+            } else if let Ok(v) = target.extract::<Vec<f64>>() {
+                if v.len() == 4 {
+                    (None, Some((v[0], v[1], v[2], v[3])))
+                } else {
+                    return Err(rt(DriverError::InvalidInput(
+                        "rect phải gồm đúng 4 số (x, y, width, height)".to_string(),
+                    )));
+                }
+            } else if let Ok(d) = target.cast::<PyDict>() {
+                let get_f = |k: &str| -> PyResult<f64> {
+                    d.get_item(k)?
+                        .ok_or_else(|| {
+                            rt(DriverError::InvalidInput(format!(
+                                "rect dict thiếu khóa '{}'",
+                                k
+                            )))
+                        })?
+                        .extract::<f64>()
+                };
+                (None, Some((get_f("x")?, get_f("y")?, get_f("width")?, get_f("height")?)))
+            } else {
+                return Err(rt(DriverError::InvalidInput(
+                    "target phải là selector (str), tuple/list (x, y, width, height), hoặc dict {x, y, width, height}"
+                        .to_string(),
+                )));
+            };
+
+        fut!(py, self.inner, |t| {
+            t.highlight(
+                selector.as_deref(),
+                rect,
+                &mode,
+                color.as_deref(),
+                outline_color.as_deref(),
+                label.as_deref(),
+                duration_ms,
+            )
+            .await
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (content, *, html=false, position="top-right".to_string(), theme="dark".to_string(), accent=None, style=None))]
+    fn draw_hud<'py>(
+        &self,
+        py: Python<'py>,
+        content: String,
+        html: bool,
+        position: String,
+        theme: String,
+        accent: Option<String>,
+        style: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let style_css = parse_style_arg(style)?;
+        fut!(py, self.inner, |t| {
+            t.draw_hud(
+                &content,
+                html,
+                &position,
+                &theme,
+                accent.as_deref(),
+                style_css.as_deref(),
+            )
+            .await
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (message, *, level="info".to_string(), duration_ms=3000, position="top-right".to_string(), theme="dark".to_string(), accent=None, icon=None, style=None))]
+    fn toast<'py>(
+        &self,
+        py: Python<'py>,
+        message: String,
+        level: String,
+        duration_ms: u64,
+        position: String,
+        theme: String,
+        accent: Option<String>,
+        icon: Option<String>,
+        style: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let style_css = parse_style_arg(style)?;
+        fut!(py, self.inner, |t| {
+            t.toast(
+                &message,
+                &level,
+                duration_ms,
+                &position,
+                &theme,
+                accent.as_deref(),
+                icon.as_deref(),
+                style_css.as_deref(),
+            )
+            .await
+        })
+    }
+
+    #[pyo3(signature = (mode="all".to_string()))]
+    fn clear_overlay<'py>(&self, py: Python<'py>, mode: String) -> PyResult<Bound<'py, PyAny>> {
+        fut!(py, self.inner, |t| t.clear_overlay(&mode).await)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1924,14 +2092,19 @@ impl PyTab {
     }
 
     // reading
-    #[pyo3(signature = (expression, isolated=false))]
+    #[pyo3(signature = (expression, isolated=false, world_name=None))]
     fn evaluate<'py>(
         &self,
         py: Python<'py>,
         expression: String,
         isolated: bool,
+        world_name: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        fut!(py, self.inner, |t| t.evaluate_in_world(&expression, isolated).await.map(PyJson))
+        fut!(py, self.inner, |t| {
+            t.evaluate_in_world(&expression, isolated, world_name.as_deref())
+                .await
+                .map(PyJson)
+        })
     }
 
     fn content<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -2955,17 +3128,29 @@ impl PyBrowserContext {
         self.proxy.clone()
     }
 
-    fn add_init_script<'py>(&self, py: Python<'py>, script: String) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (script, isolated=false, world_name=None))]
+    fn add_init_script<'py>(
+        &self,
+        py: Python<'py>,
+        script: String,
+        isolated: bool,
+        world_name: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let b = Arc::clone(&self.browser);
         let cid = self.context_id.clone();
         let proxy = self.proxy.clone();
         let auth = self.proxy_auth.clone();
         let opts = self.options.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            opts.init_scripts.lock().await.push(script.clone());
+            opts.init_scripts
+                .lock()
+                .await
+                .push((script.clone(), isolated, world_name.clone()));
             if let Ok(tabs) = b.list_tabs_in_context(&cid, proxy, auth, &opts).await {
                 for t in tabs {
-                    let _ = t.add_init_script(&script).await;
+                    let _ = t
+                        .add_init_script(&script, isolated, world_name.as_deref())
+                        .await;
                 }
             }
             Ok::<(), PyErr>(())
