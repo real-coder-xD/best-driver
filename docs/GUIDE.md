@@ -1,6 +1,6 @@
 # `best-driver` Production Guide
 
-> Looking for Quickstart, Installation, or the full API Reference? See [`README.md`](../README.md).
+> Looking for Quickstart, Installation, or the full API Reference? See [`README.md`](https://github.com/real-coder-xD/best-driver/blob/main/README.md) or [Home](index.md).
 
 Practical deep-dive guide for advanced production patterns in `best-driver`:
 1. **Native Rust Adblock (`AdblockEngine`)** — runs outside the Python GIL inside the Tokio CDP multiplexer, with zero MITM (100% TLS/JA4 parity) and no `--load-extension`.
@@ -766,7 +766,7 @@ if __name__ == "__main__":
 - **Android vs. iOS Parity:**
   - **Android (`pixel_8`, `galaxy_s24`, ...):** highest stealth parity on Chromium (same Blink/V8 engine, authentic reduced UA `Android 10; K`, live-matched Chrome version & GREASE Client Hints, `Sec-CH-UA-Mobile: ?1`, `navigator.maxTouchPoints == 5`, and Web Worker `platform = "Linux armv81"` sync).
   - **iOS (`iphone_16`, `iphone_16_pro_max`, ...):** sets iOS Safari UA, `navigator.platform = "iPhone"` (including Web Workers), touch events, and cleanly deletes `Navigator.prototype.deviceMemory` & `window.chrome` so modern anti-bots (`Rebrowser`, `BotD`, `BrowserScan`, `deviceandbrowserinfo`, `CreepJS`) pass cleanly. Note that Chromium's Blink engine still differs from native iOS WebKit at deep hardware/CSS levels, so prefer Android presets for maximum anti-bot stealth.
-- **Interactive Demo:** see [`examples/desktop_app_demo.py`](../examples/desktop_app_demo.py) (`--site`, `--mobile [preset]`, `--frameless`).
+- **Interactive Demo:** see [`examples/desktop_app_demo.py`](https://github.com/real-coder-xD/best-driver/blob/main/examples/desktop_app_demo.py) (`--site`, `--mobile [preset]`, `--frameless`).
 
 ---
 

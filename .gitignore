@@ -1,5 +1,6 @@
 /target
 /http_tls/
+/site/
 
 # Build wheels & binary extensions
 *.whl
