@@ -25,32 +25,70 @@ theme:
         name: Switch to dark mode
   features:
     - navigation.tabs
+    - navigation.tabs.sticky
     - navigation.sections
+    - navigation.expand
     - navigation.top
+    - navigation.footer
+    - toc.follow
     - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
     - search.suggest
     - search.highlight
 
 nav:
-  - Home: index.md
-  - Quickstart: quickstart.md
-  - Locators & Input: locators-input.md
-  - Stealth & Overlays: stealth-overlays.md
-  - Desktop & Mobile Apps: desktop-mobile.md
-  - Adblock, Network & Pool: network-adblock-pool.md
-  - API Reference: api-reference.md
-  - Production Guide: GUIDE.md
+  - Overview: index.md
+  - Getting Started:
+      - Installation & Setup: getting-started/installation.md
+      - Quickstart & Core Workflow: getting-started/quickstart.md
+  - Core Automation:
+      - Smart Locators, Shadow DOM & Elements: core/locators-elements.md
+      - Iframes, Popups & Live Events: core/iframes-popups-events.md
+      - Biological Input, Keyboard & Forms: core/input-forms.md
+      - Cookies, Sessions, Profiles & Proxies: core/cookies-sessions.md
+  - Stealth & Apps:
+      - Anti-Detection Architecture: stealth/anti-detection.md
+      - Win32 Cloaking, Isolated World & Overlays: stealth/cloaking-overlays.md
+      - Desktop & Mobile App Mode: stealth/desktop-mobile.md
+  - Networking & Scale:
+      - Native Rust Adblock Engine: networking/adblock.md
+      - Interception, Streams, HAR & Tracing: networking/interception-har-tracing.md
+      - Concurrency (BrowserPool & run_parallel): networking/concurrency-pool.md
+      - Synchronized http_tls Session Handoff: networking/http-tls-handoff.md
+  - API Reference:
+      - Top-Level Functions: reference/functions.md
+      - Browser & BrowserContext: reference/browser-context.md
+      - Tab (Complete Reference): reference/tab.md
+      - Element, Locator & FrameLocator: reference/element-locator.md
+      - Adblock, Pool, Route & Streams: reference/network-adblock-pool.md
+      - Desktop, Mobile & Type Definitions: reference/desktop-types.md
+  - Guides & Internals:
+      - Architecture & Error Handling: reference/architecture-errors.md
+      - Migration Guide & FAQ: reference/migration-faq.md
+      - Production Deep-Dive Cookbook: GUIDE.md
+      - Changelog: reference/changelog.md
 
 markdown_extensions:
   - pymdownx.highlight:
       anchor_linenums: true
-  - pymdownx.superfences
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
   - pymdownx.tabbed:
       alternate_style: true
   - pymdownx.details
+  - pymdownx.keys
   - admonition
-  - tables
   - attr_list
+  - def_list
   - md_in_html
+  - tables
   - toc:
       permalink: true

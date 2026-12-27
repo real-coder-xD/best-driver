@@ -104,7 +104,7 @@ All notable changes to `best-driver` are documented in this file.
 - **High-Level Concurrent Pool (`python/best_driver/pool.py`, `BrowserPool`, `PoolStream`, `run_parallel`)**:
   - Bounded concurrent execution over isolated `BrowserContext`s (`mode="context"`, 1..K browsers, ~5–10× lower RAM) or dedicated Chromium processes (`mode="browser"`, distinct `user_data_dirs`, anchor-tab retention, stray popup sweep).
   - Pre-compiles and shares a single native Rust `AdblockEngine` across all pool workers, supports `map()`, `run()`, streaming `iter_completed()` (`PoolStream` with `async with` early-break cleanup), per-job/per-slot proxy rotation, `retries`, `timeout`, `return_exceptions`, and automatic crash recovery (`restart_on_crash=True`).
-- **Documentation & E2E Suites**: Added [`docs/GUIDE_ADBLOCK_AND_POOL.md`](docs/GUIDE_ADBLOCK_AND_POOL.md), updated `README.md` and PEP 561 stubs (`__init__.pyi`), and added `tests/test_adblock.py`, `tests/test_concurrency.py`, and `tests/test_pool.py`.
+- **Documentation & E2E Suites**: Added `docs/GUIDE_ADBLOCK_AND_POOL.md` (later renamed to [`docs/GUIDE.md`](https://github.com/real-coder-xD/best-driver/blob/main/docs/GUIDE.md)), updated `README.md` and PEP 561 stubs (`__init__.pyi`), and added `tests/test_adblock.py`, `tests/test_concurrency.py`, and `tests/test_pool.py`.
 
 ### Fixed
 - **Multithreading & Multiprocessing Concurrency (`src/browser.rs`, `src/tab.rs`, `src/lib.rs`, `src/adblock.rs`)**:
