@@ -61,16 +61,134 @@ pub fn bezier_trajectory(sx: f64, sy: f64, x: f64, y: f64) -> Vec<(f64, f64, u64
         let mut by = uuu * sy + 3.0 * uu * ease * p1_y + 3.0 * u * tt * p2_y + ttt * y;
 
         if i < steps {
-            let tx = (jitter(0, 1000).as_millis() as f64 / 1000.0 - 0.5) * 0.5;
-            let ty = (jitter(0, 1000).as_millis() as f64 / 1000.0 - 0.5) * 0.5;
+            let tx = (jitter(0, 1000).as_millis() as f64 / 1000.0 - 0.5) * 2.2;
+            let ty = (jitter(0, 1000).as_millis() as f64 / 1000.0 - 0.5) * 2.2;
             bx += tx;
             by += ty;
         }
 
-        let base_sleep = if !(0.2..=0.8).contains(&t) { 8 } else { 5 };
+        let base_sleep = if !(0.2..=0.8).contains(&t) { 10 } else { 7 };
         points.push((bx, by, base_sleep));
     }
     points
+}
+
+/// Picks a realistic starting cursor position for the very first mouse move on a fresh tab
+/// so trajectories never originate robotically from `(0, 0)`.
+pub fn natural_mouse_origin(target_x: f64, target_y: f64) -> (f64, f64) {
+    let r1 = (fast_rand_u64() % 1000) as f64 / 1000.0;
+    let r2 = (fast_rand_u64() % 1000) as f64 / 1000.0;
+    let angle = r1 * std::f64::consts::TAU;
+    let radius = 140.0 + r2 * 220.0;
+    let ox = (target_x + angle.cos() * radius).clamp(24.0, 960.0);
+    let oy = (target_y + angle.sin() * radius).clamp(24.0, 680.0);
+    if ((ox - target_x).powi(2) + (oy - target_y).powi(2)).sqrt() < 40.0 {
+        ((target_x + 180.0).min(960.0), (target_y + 120.0).min(680.0))
+    } else {
+        (ox, oy)
+    }
+}
+
+/// Maps a printable US-QWERTY ASCII character to `(code, windowsVirtualKeyCode, shifted, unmodified_char)`.
+pub fn char_key_spec(ch: char) -> Option<(&'static str, i64, bool, char)> {
+    Some(match ch {
+        'a' => ("KeyA", 65, false, 'a'),
+        'b' => ("KeyB", 66, false, 'b'),
+        'c' => ("KeyC", 67, false, 'c'),
+        'd' => ("KeyD", 68, false, 'd'),
+        'e' => ("KeyE", 69, false, 'e'),
+        'f' => ("KeyF", 70, false, 'f'),
+        'g' => ("KeyG", 71, false, 'g'),
+        'h' => ("KeyH", 72, false, 'h'),
+        'i' => ("KeyI", 73, false, 'i'),
+        'j' => ("KeyJ", 74, false, 'j'),
+        'k' => ("KeyK", 75, false, 'k'),
+        'l' => ("KeyL", 76, false, 'l'),
+        'm' => ("KeyM", 77, false, 'm'),
+        'n' => ("KeyN", 78, false, 'n'),
+        'o' => ("KeyO", 79, false, 'o'),
+        'p' => ("KeyP", 80, false, 'p'),
+        'q' => ("KeyQ", 81, false, 'q'),
+        'r' => ("KeyR", 82, false, 'r'),
+        's' => ("KeyS", 83, false, 's'),
+        't' => ("KeyT", 84, false, 't'),
+        'u' => ("KeyU", 85, false, 'u'),
+        'v' => ("KeyV", 86, false, 'v'),
+        'w' => ("KeyW", 87, false, 'w'),
+        'x' => ("KeyX", 88, false, 'x'),
+        'y' => ("KeyY", 89, false, 'y'),
+        'z' => ("KeyZ", 90, false, 'z'),
+        'A' => ("KeyA", 65, true, 'a'),
+        'B' => ("KeyB", 66, true, 'b'),
+        'C' => ("KeyC", 67, true, 'c'),
+        'D' => ("KeyD", 68, true, 'd'),
+        'E' => ("KeyE", 69, true, 'e'),
+        'F' => ("KeyF", 70, true, 'f'),
+        'G' => ("KeyG", 71, true, 'g'),
+        'H' => ("KeyH", 72, true, 'h'),
+        'I' => ("KeyI", 73, true, 'i'),
+        'J' => ("KeyJ", 74, true, 'j'),
+        'K' => ("KeyK", 75, true, 'k'),
+        'L' => ("KeyL", 76, true, 'l'),
+        'M' => ("KeyM", 77, true, 'm'),
+        'N' => ("KeyN", 78, true, 'n'),
+        'O' => ("KeyO", 79, true, 'o'),
+        'P' => ("KeyP", 80, true, 'p'),
+        'Q' => ("KeyQ", 81, true, 'q'),
+        'R' => ("KeyR", 82, true, 'r'),
+        'S' => ("KeyS", 83, true, 's'),
+        'T' => ("KeyT", 84, true, 't'),
+        'U' => ("KeyU", 85, true, 'u'),
+        'V' => ("KeyV", 86, true, 'v'),
+        'W' => ("KeyW", 87, true, 'w'),
+        'X' => ("KeyX", 88, true, 'x'),
+        'Y' => ("KeyY", 89, true, 'y'),
+        'Z' => ("KeyZ", 90, true, 'z'),
+        '0' => ("Digit0", 48, false, '0'),
+        '1' => ("Digit1", 49, false, '1'),
+        '2' => ("Digit2", 50, false, '2'),
+        '3' => ("Digit3", 51, false, '3'),
+        '4' => ("Digit4", 52, false, '4'),
+        '5' => ("Digit5", 53, false, '5'),
+        '6' => ("Digit6", 54, false, '6'),
+        '7' => ("Digit7", 55, false, '7'),
+        '8' => ("Digit8", 56, false, '8'),
+        '9' => ("Digit9", 57, false, '9'),
+        ')' => ("Digit0", 48, true, '0'),
+        '!' => ("Digit1", 49, true, '1'),
+        '@' => ("Digit2", 50, true, '2'),
+        '#' => ("Digit3", 51, true, '3'),
+        '$' => ("Digit4", 52, true, '4'),
+        '%' => ("Digit5", 53, true, '5'),
+        '^' => ("Digit6", 54, true, '6'),
+        '&' => ("Digit7", 55, true, '7'),
+        '*' => ("Digit8", 56, true, '8'),
+        '(' => ("Digit9", 57, true, '9'),
+        ' ' => ("Space", 32, false, ' '),
+        '-' => ("Minus", 189, false, '-'),
+        '_' => ("Minus", 189, true, '-'),
+        '=' => ("Equal", 187, false, '='),
+        '+' => ("Equal", 187, true, '='),
+        '[' => ("BracketLeft", 219, false, '['),
+        '{' => ("BracketLeft", 219, true, '['),
+        ']' => ("BracketRight", 221, false, ']'),
+        '}' => ("BracketRight", 221, true, ']'),
+        '\\' => ("Backslash", 220, false, '\\'),
+        '|' => ("Backslash", 220, true, '\\'),
+        ';' => ("Semicolon", 186, false, ';'),
+        ':' => ("Semicolon", 186, true, ';'),
+        '\'' => ("Quote", 222, false, '\''),
+        '"' => ("Quote", 222, true, '\''),
+        ',' => ("Comma", 188, false, ','),
+        '<' => ("Comma", 188, true, ','),
+        '.' => ("Period", 190, false, '.'),
+        '>' => ("Period", 190, true, '.'),
+        '/' => ("Slash", 191, false, '/'),
+        '?' => ("Slash", 191, true, '/'),
+        '`' => ("Backquote", 192, false, '`'),
+        '~' => ("Backquote", 192, true, '`'),
+        _ => return None,
+    })
 }
 
 /// Generates smooth S-curve drag points `(x, y)` for sliding captchas / swipe gestures.
@@ -344,5 +462,26 @@ mod tests {
         let vals: std::collections::HashSet<u128> =
             (0..32).map(|_| jitter(0, 10_000).as_millis()).collect();
         assert!(vals.len() > 8, "expected distinct jitter values, got {:?}", vals);
+    }
+
+    #[test]
+    fn char_key_spec_maps_letters_digits_and_shifted_symbols() {
+        assert_eq!(char_key_spec('a'), Some(("KeyA", 65, false, 'a')));
+        assert_eq!(char_key_spec('Z'), Some(("KeyZ", 90, true, 'z')));
+        assert_eq!(char_key_spec('@'), Some(("Digit2", 50, true, '2')));
+        assert_eq!(char_key_spec('.'), Some(("Period", 190, false, '.')));
+        assert_eq!(char_key_spec('!'), Some(("Digit1", 49, true, '1')));
+        assert_eq!(char_key_spec(' '), Some(("Space", 32, false, ' ')));
+        assert_eq!(char_key_spec('ệ'), None);
+    }
+
+    #[test]
+    fn natural_mouse_origin_avoids_zero_corner() {
+        for _ in 0..16 {
+            let (ox, oy) = natural_mouse_origin(400.0, 250.0);
+            assert!(ox >= 24.0 && oy >= 24.0);
+            let d = ((ox - 400.0).powi(2) + (oy - 250.0).powi(2)).sqrt();
+            assert!(d >= 40.0);
+        }
     }
 }

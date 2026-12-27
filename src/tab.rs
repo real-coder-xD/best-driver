@@ -16,7 +16,10 @@ use crate::adblock::{
 use crate::browser::derive_tls_preset;
 use crate::cdp::{CdpSession, SessionEventRx};
 use crate::error::{DriverError, DriverResult};
-use crate::input::{bezier_trajectory, jitter, parse_key_chord, swipe_trajectory};
+use crate::input::{
+    bezier_trajectory, char_key_spec, jitter, natural_mouse_origin, parse_key_chord,
+    swipe_trajectory,
+};
 use crate::locator::{
     child_sel_all_fn, child_sel_fn, find_pierced_backend_node_ids,
     find_pierced_text_backend_node_ids, js_str, sel_all_expr, sel_expr, sel_text_expr,
@@ -36,7 +39,7 @@ pub struct Tab {
     top_cdp: Option<Arc<CdpSession>>,
     oopif_ancestors: Vec<(Arc<CdpSession>, String)>,
     detach_on_drop: bool,
-    mouse: StdMutex<(f64, f64)>,
+    mouse: StdMutex<Option<(f64, f64)>>,
     last_remote_ip: StdMutex<Option<String>>,
     dialog_task: StdMutex<Option<JoinHandle<()>>>,
     auth_task: StdMutex<Option<JoinHandle<()>>>,
@@ -97,7 +100,7 @@ impl Tab {
             top_cdp: None,
             oopif_ancestors: Vec::new(),
             detach_on_drop: false,
-            mouse: StdMutex::new((0.0, 0.0)),
+            mouse: StdMutex::new(None),
             last_remote_ip: StdMutex::new(None),
             dialog_task: StdMutex::new(None),
             auth_task: StdMutex::new(None),
@@ -834,7 +837,10 @@ impl Tab {
     /// Moves the cursor along a biological cubic Bézier curve with speed easing and micro-tremors.
     pub async fn mouse_move(&self, x: f64, y: f64) -> DriverResult<()> {
         self.ensure_input_active().await;
-        let (sx, sy) = *self.mouse.lock().map_err(|e| DriverError::Connection(e.to_string()))?;
+        let (sx, sy) = {
+            let prev = *self.mouse.lock().map_err(|e| DriverError::Connection(e.to_string()))?;
+            prev.unwrap_or_else(|| natural_mouse_origin(x, y))
+        };
         let points = bezier_trajectory(sx, sy, x, y);
         for (bx, by, base_sleep) in points {
             self.cdp.call("Input.dispatchMouseEvent", json!({
@@ -842,9 +848,9 @@ impl Tab {
                 "x": bx,
                 "y": by
             })).await?;
-            tokio::time::sleep(jitter(base_sleep, 6)).await;
+            tokio::time::sleep(jitter(base_sleep, 10)).await;
         }
-        *self.mouse.lock().map_err(|e| DriverError::Connection(e.to_string()))? = (x, y);
+        *self.mouse.lock().map_err(|e| DriverError::Connection(e.to_string()))? = Some((x, y));
         Ok(())
     }
 
@@ -1131,7 +1137,7 @@ impl Tab {
         self.cdp.call("Input.dispatchMouseEvent", json!({
             "type": "mouseReleased", "button": "left", "buttons": 0, "clickCount": 1, "x": tx, "y": ty
         })).await?;
-        *self.mouse.lock().map_err(|e| DriverError::Connection(e.to_string()))? = (tx, ty);
+        *self.mouse.lock().map_err(|e| DriverError::Connection(e.to_string()))? = Some((tx, ty));
         Ok(())
     }
 
@@ -1155,7 +1161,7 @@ impl Tab {
         self.cdp.call("Input.dispatchMouseEvent", json!({
             "type": "mouseReleased", "button": "left", "buttons": 0, "clickCount": 1, "x": x2, "y": y2
         })).await?;
-        *self.mouse.lock().map_err(|e| DriverError::Connection(e.to_string()))? = (x2, y2);
+        *self.mouse.lock().map_err(|e| DriverError::Connection(e.to_string()))? = Some((x2, y2));
         Ok(())
     }
 
@@ -1259,6 +1265,91 @@ impl Tab {
         Err(DriverError::NotFound(selector.to_string()))
     }
 
+    async fn dispatch_typed_char(&self, ch: char, hold_base: u64, hold_spread: u64) -> DriverResult<()> {
+        let s = ch.to_string();
+        if let Some((code, vk, shifted, unmod)) = char_key_spec(ch) {
+            let mods = if shifted { 8 } else { 0 };
+            if shifted {
+                self.cdp
+                    .call(
+                        "Input.dispatchKeyEvent",
+                        json!({
+                            "type": "rawKeyDown",
+                            "modifiers": 8,
+                            "key": "Shift",
+                            "code": "ShiftLeft",
+                            "windowsVirtualKeyCode": 16,
+                            "nativeVirtualKeyCode": 16,
+                        }),
+                    )
+                    .await?;
+                tokio::time::sleep(jitter(12, 18)).await;
+            }
+            self.cdp
+                .call(
+                    "Input.dispatchKeyEvent",
+                    json!({
+                        "type": "keyDown",
+                        "modifiers": mods,
+                        "key": s,
+                        "code": code,
+                        "windowsVirtualKeyCode": vk,
+                        "nativeVirtualKeyCode": vk,
+                        "text": s,
+                        "unmodifiedText": unmod.to_string(),
+                    }),
+                )
+                .await?;
+            tokio::time::sleep(jitter(hold_base, hold_spread)).await;
+            self.cdp
+                .call(
+                    "Input.dispatchKeyEvent",
+                    json!({
+                        "type": "keyUp",
+                        "modifiers": mods,
+                        "key": s,
+                        "code": code,
+                        "windowsVirtualKeyCode": vk,
+                        "nativeVirtualKeyCode": vk,
+                    }),
+                )
+                .await?;
+            if shifted {
+                tokio::time::sleep(jitter(10, 16)).await;
+                self.cdp
+                    .call(
+                        "Input.dispatchKeyEvent",
+                        json!({
+                            "type": "keyUp",
+                            "modifiers": 0,
+                            "key": "Shift",
+                            "code": "ShiftLeft",
+                            "windowsVirtualKeyCode": 16,
+                            "nativeVirtualKeyCode": 16,
+                        }),
+                    )
+                    .await?;
+            }
+        } else {
+            self.cdp
+                .call(
+                    "Input.dispatchKeyEvent",
+                    json!({
+                        "type": "keyDown",
+                        "text": s,
+                        "unmodifiedText": s,
+                        "key": s,
+                    }),
+                )
+                .await?;
+            tokio::time::sleep(jitter(hold_base, hold_spread)).await;
+            self.cdp
+                .call("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": s }))
+                .await?;
+        }
+        Ok(())
+    }
+
     pub async fn type_text(&self, text: &str, delay_ms: u64) -> DriverResult<()> {
         self.ensure_input_active().await;
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -1271,12 +1362,7 @@ impl Tab {
                 self.press_key("Tab").await?;
                 continue;
             }
-            let s = ch.to_string();
-            self.cdp.call("Input.dispatchKeyEvent", json!({
-                "type": "keyDown", "text": s, "unmodifiedText": s, "key": s
-            })).await?;
-            tokio::time::sleep(jitter(15, 20)).await;
-            self.cdp.call("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": s })).await?;
+            self.dispatch_typed_char(ch, 15, 20).await?;
             tokio::time::sleep(jitter(delay_ms, delay_ms / 2 + 1)).await;
         }
         Ok(())
@@ -1305,12 +1391,7 @@ impl Tab {
                 tokio::time::sleep(jitter(90, 70)).await;
                 continue;
             }
-            let s = ch.to_string();
-            self.cdp.call("Input.dispatchKeyEvent", json!({
-                "type": "keyDown", "text": s, "unmodifiedText": s, "key": s
-            })).await?;
-            tokio::time::sleep(jitter(40, 45)).await;
-            self.cdp.call("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": s })).await?;
+            self.dispatch_typed_char(ch, 40, 45).await?;
 
             let inter_key_delay = match ch {
                 ' ' => jitter(90, 80),
@@ -2163,7 +2244,7 @@ impl Tab {
             top_cdp: self.top_cdp.clone(),
             oopif_ancestors: self.oopif_ancestors.clone(),
             detach_on_drop: false,
-            mouse: StdMutex::new((0.0, 0.0)),
+            mouse: StdMutex::new(None),
             last_remote_ip: StdMutex::new(None),
             dialog_task: StdMutex::new(None),
             auth_task: StdMutex::new(None),
@@ -2683,7 +2764,7 @@ impl Tab {
         );
         self.cdp
             .connection()
-            .set_worker_ua_override(Some(ua_params.clone()));
+            .set_worker_ua_override(&self.target_id, Some(ua_params.clone()));
         self.cdp
             .call("Emulation.setUserAgentOverride", ua_params)
             .await?;
@@ -2735,7 +2816,7 @@ impl Tab {
         let ua_params = crate::browser::build_ios_ua_override(ios_version, accept_language);
         self.cdp
             .connection()
-            .set_worker_ua_override(Some(ua_params.clone()));
+            .set_worker_ua_override(&self.target_id, Some(ua_params.clone()));
         self.cdp
             .call("Emulation.setUserAgentOverride", ua_params)
             .await?;
@@ -2762,7 +2843,7 @@ impl Tab {
 
     /// Reversibly clears mobile (Android / iOS) emulation (touch, device metrics, and UA/Client Hints).
     pub async fn clear_android_emulation(&self) -> DriverResult<()> {
-        self.cdp.connection().set_worker_ua_override(None);
+        self.cdp.connection().set_worker_ua_override(&self.target_id, None);
         {
             let mut slot = self.ios_script_id.lock().await;
             if let Some(id) = slot.take() {

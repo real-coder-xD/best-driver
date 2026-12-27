@@ -818,6 +818,13 @@ impl BrowserCore {
                             .and_then(|v| v.as_str())
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
+                        let parent_id = ev
+                            .params
+                            .pointer("/targetInfo/parentId")
+                            .and_then(|v| v.as_str())
+                            .or_else(|| ev.params.pointer("/targetInfo/parentFrameId").and_then(|v| v.as_str()))
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
                         let waiting = ev
                             .params
                             .get("waitingForDebugger")
@@ -842,7 +849,9 @@ impl BrowserCore {
                                 // service_worker / shared_worker / dedicated worker targets before resuming
                                 // so `WorkerNavigator.platform` and `userAgent` stay 100% consistent with pages.
                                 if matches!(ttype.as_str(), "service_worker" | "shared_worker" | "worker") {
-                                    let eff_ua = conn_c.worker_ua_override().or_else(|| ua_c.clone());
+                                    let eff_ua = conn_c
+                                        .worker_ua_override_for(parent_id.as_deref())
+                                        .or_else(|| ua_c.clone());
                                     if let Some(ua_params) = eff_ua {
                                         let _ = tokio::join!(
                                             conn_c.call_raw(Some(&sid), "Emulation.setUserAgentOverride", ua_params.clone()),
@@ -928,6 +937,7 @@ impl BrowserCore {
                     }
                     "Target.targetDestroyed" => {
                         if let Some(tid) = ev.params.get("targetId").and_then(|v| v.as_str()) {
+                            conn_sup.set_worker_ua_override(tid, None);
                             tabs_sup.lock().await.remove(tid);
                             sessions_sup.lock().await.remove(tid);
                             armed_sup.lock().await.remove(tid);

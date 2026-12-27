@@ -642,6 +642,82 @@ def test_desktop_and_mobile_work_with_native_adblock(server_url: str) -> None:
     asyncio.run(run())
 
 
+def test_behavioral_typing_codes_shift_and_non_zero_mouse_origin(server_url: str) -> None:
+    """Verify `human_type` dispatches authentic `code`/`keyCode`/`Shift` and first mouse move avoids `(0,0)`."""
+
+    async def run() -> None:
+        async with await best_driver.start(headless=True) as browser:
+            tab = await browser.get(f"{server_url}/", wait_until="load")
+            await tab.evaluate(
+                """(() => {
+                    const inp = document.createElement('input');
+                    inp.id = 'beh-inp';
+                    inp.style.margin = '120px';
+                    document.body.appendChild(inp);
+                    window.__kd = [];
+                    window.__mm = [];
+                    inp.addEventListener('keydown', (e) => {
+                        window.__kd.push({ key: e.key, code: e.code, keyCode: e.keyCode, shift: e.shiftKey, trusted: e.isTrusted });
+                    });
+                    document.addEventListener('mousemove', (e) => {
+                        window.__mm.push([Math.round(e.clientX), Math.round(e.clientY)]);
+                    });
+                })()"""
+            )
+            await tab.click("#beh-inp")
+            await tab.human_type("#beh-inp", "Ab@1.")
+
+            val = await tab.value("#beh-inp")
+            kd = await tab.evaluate("window.__kd")
+            mm = await tab.evaluate("window.__mm")
+
+            assert val == "Ab@1."
+            assert len(mm) >= 10
+            assert mm[0] != [0, 0] and (mm[0][0] >= 10 or mm[0][1] >= 10)
+            by_key = {e["key"]: e for e in kd}
+            assert by_key["A"]["code"] == "KeyA" and by_key["A"]["keyCode"] == 65 and by_key["A"]["shift"] is True
+            assert by_key["b"]["code"] == "KeyB" and by_key["b"]["keyCode"] == 66 and by_key["b"]["shift"] is False
+            assert by_key["@"]["code"] == "Digit2" and by_key["@"]["keyCode"] == 50 and by_key["@"]["shift"] is True
+            assert by_key["1"]["code"] == "Digit1" and by_key["1"]["keyCode"] == 49
+            assert by_key["."]["code"] == "Period" and by_key["."]["keyCode"] == 190
+            assert "Shift" in by_key and by_key["Shift"]["code"] == "ShiftLeft"
+            assert all(e["trusted"] is True for e in kd)
+
+    asyncio.run(run())
+
+
+def test_mixed_desktop_and_android_tabs_in_single_browser_worker_isolation(server_url: str) -> None:
+    """Verify Desktop and Android tabs sharing one Browser keep independent Web Worker platforms."""
+
+    worker_js = """new Promise((resolve, reject) => {
+        const blob = new Blob([
+            "self.postMessage({ ua: navigator.userAgent, platform: navigator.platform });"
+        ], { type: "application/javascript" });
+        const url = URL.createObjectURL(blob);
+        const w = new Worker(url);
+        const timer = setTimeout(() => { w.terminate(); reject(new Error('worker timeout')); }, 5000);
+        w.onerror = (err) => { clearTimeout(timer); w.terminate(); reject(new Error(err.message || 'worker error')); };
+        w.onmessage = (e) => { clearTimeout(timer); w.terminate(); URL.revokeObjectURL(url); resolve(e.data); };
+    })"""
+
+    async def run() -> None:
+        async with await best_driver.start(headless=True) as browser:
+            desk_tab = await browser.get(f"{server_url}/", wait_until="load")
+            mob_tab = await browser.new_tab("about:blank")
+            await mob_tab.emulate_android(model="Pixel 8")
+            await mob_tab.get(f"{server_url}/", wait_until="load")
+
+            desk_w = await desk_tab.evaluate(worker_js)
+            mob_w = await mob_tab.evaluate(worker_js)
+
+            assert mob_w["platform"] == "Linux armv81"
+            assert "Android 10; K" in mob_w["ua"]
+            assert desk_w["platform"] != "Linux armv81"
+            assert "Android 10; K" not in desk_w["ua"]
+
+    asyncio.run(run())
+
+
 def test_desktop_public_exports() -> None:
     for name in (
         "ANDROID_DEVICES",

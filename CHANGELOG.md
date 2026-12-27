@@ -2,6 +2,17 @@
 
 All notable changes to `best-driver` are documented in this file.
 
+## [0.5.8] - 2026-12-27
+
+### Improved
+- **Behavioral Input Realism (`src/input.rs`, `src/tab.rs`)**:
+  - Added full US-QWERTY `char_key_spec()` mapping so `human_type()` and `type_text()` dispatch authentic `code` (`KeyA`, `Digit1`, `Period`, `Space`, ...), `windowsVirtualKeyCode` / `nativeVirtualKeyCode`, `unmodifiedText`, and paired `ShiftLeft` down/up events for uppercase letters and shifted symbols (eliminating synthetic `e.code === ""` / `e.keyCode === 0` signatures while preserving Unicode fallback).
+  - Added `natural_mouse_origin()` and refined Cubic Bézier micro-tremor/cadence so the first `mouse_move()` on a fresh tab never originates robotically from `(0, 0)` — achieving `26/26` `isBot: false` (`suspiciousClientSideBehavior: false`, `hasCDPMouseLeak: false`, `superHumanSpeed: false`) across Desktop, Android, and iOS behavioral tests.
+- **Per-Tab Web Worker UA Isolation (`src/cdp.rs`, `src/tab.rs`, `src/lib.rs`)**:
+  - Scoped dynamic mobile `worker_ua_overrides` by `parent_target_id` (with automatic cleanup on `Target.targetDestroyed`) so Desktop and Android/iOS tabs sharing a single `Browser` keep independent Web Worker `navigator.platform` and `userAgent` values with zero cross-tab bleed.
+- **Tests & Banner (`tests/test_desktop.py`, `docs/assets/banner.jpg`)**:
+  - Added Rust unit tests (`char_key_spec`, `natural_mouse_origin`) and Python E2E tests verifying authentic `code`/`keyCode`/`Shift`, non-`(0,0)` initial cursor origin, and mixed Desktop + Android single-browser worker isolation, and updated banner to `v0.5.8`.
+
 ## [0.5.7] - 2026-12-27
 
 ### Added
