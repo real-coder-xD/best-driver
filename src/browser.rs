@@ -737,10 +737,13 @@ impl WindowChromeOptions {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
 pub(crate) const WIN_WS_CAPTION: isize = 0x00C0_0000;
+#[cfg(any(target_os = "windows", test))]
 pub(crate) const WIN_WS_THICKFRAME: isize = 0x0004_0000;
 
 /// Removes title-bar (`WS_CAPTION`) and sizing-frame (`WS_THICKFRAME`) flags from a Win32 style mask.
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn compute_frameless_style(style: isize) -> isize {
     style & !(WIN_WS_CAPTION | WIN_WS_THICKFRAME)
 }
