@@ -1,6 +1,6 @@
 site_name: best-driver
 site_description: Undetected, GIL-free Chromium CDP Automation Engine for Python built in Rust (PyO3 + Tokio)
-site_url: https://best-driver.readthedocs.io/
+site_url: https://real-coder-xD.github.io/best-driver/
 repo_url: https://github.com/real-coder-xD/best-driver
 repo_name: real-coder-xD/best-driver
 edit_uri: edit/main/docs/
