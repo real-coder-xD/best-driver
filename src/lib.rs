@@ -377,6 +377,11 @@ pub struct BrowserCore {
 impl Drop for BrowserCore {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::SeqCst);
+        if let Ok(g) = self.process.try_lock() {
+            if let Some(p) = g.as_ref() {
+                browser::release_saved_chrome(p.pid());
+            }
+        }
         #[cfg(target_os = "windows")]
         if let Ok(mut g) = self.attached_cloak.lock() {
             if let Some(w) = g.take() {
@@ -833,14 +838,43 @@ impl BrowserCore {
                             if (ttype == "page" || ttype == "iframe") && !tid.is_empty() {
                                 arm_target_once(&conn_c, &armed_c, &tid, &sid, ua_c.as_ref(), stealth, waiting).await;
                             } else {
-                                // Strip `HeadlessChrome/` inside service_worker / shared_worker / dedicated worker targets
-                                // before resuming their execution so `ServiceWorkerGlobalScope.navigator.userAgent` matches pages.
+                                // Propagate dynamic mobile/worker UA override (or headless UA cleanup) into
+                                // service_worker / shared_worker / dedicated worker targets before resuming
+                                // so `WorkerNavigator.platform` and `userAgent` stay 100% consistent with pages.
                                 if matches!(ttype.as_str(), "service_worker" | "shared_worker" | "worker") {
-                                    if let Some(ref ua_params) = ua_c {
+                                    let eff_ua = conn_c.worker_ua_override().or_else(|| ua_c.clone());
+                                    if let Some(ua_params) = eff_ua {
                                         let _ = tokio::join!(
                                             conn_c.call_raw(Some(&sid), "Emulation.setUserAgentOverride", ua_params.clone()),
                                             conn_c.call_raw(Some(&sid), "Network.setUserAgentOverride", ua_params.clone()),
                                         );
+                                        // Chromium's `Network.setUserAgentOverride` propagates `userAgent` and
+                                        // `userAgentMetadata` to workers, but `WorkerNavigator.platform` stays on
+                                        // the host OS value (e.g. `Win32`). Patch the worker prototype before
+                                        // resuming so `navigator.platform` matches the page (zero `Runtime.enable`).
+                                        if let Some(plat) = ua_params
+                                            .get("platform")
+                                            .and_then(|v| v.as_str())
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            let plat_json = serde_json::to_string(plat)
+                                                .unwrap_or_else(|_| "\"Linux armv81\"".to_string());
+                                            let del_mem = if plat == "iPhone" {
+                                                " delete p.deviceMemory;"
+                                            } else {
+                                                ""
+                                            };
+                                            let js = format!(
+                                                "(() => {{ try {{ const p = Object.getPrototypeOf(navigator); if (p) {{ Object.defineProperty(p, 'platform', {{ get: () => {plat_json}, enumerable: true, configurable: true }});{del_mem} }} }} catch (_) {{}} }})()"
+                                            );
+                                            let _ = conn_c
+                                                .call_raw(
+                                                    Some(&sid),
+                                                    "Runtime.evaluate",
+                                                    json!({ "expression": js }),
+                                                )
+                                                .await;
+                                        }
                                     }
                                 }
                                 if waiting {
@@ -1365,7 +1399,20 @@ impl BrowserCore {
         }
     }
 
+    async fn resolve_pid(&self) -> Option<u32> {
+        if let Some(pid) = self.process.lock().await.as_ref().map(|p| p.pid()) {
+            return Some(pid);
+        }
+        if !self.user_data_dir.is_empty() {
+            return profile_lock::read_shared_pid(std::path::Path::new(&self.user_data_dir));
+        }
+        None
+    }
+
     async fn stop(&self) -> Vec<String> {
+        if let Some(pid) = self.resolve_pid().await {
+            browser::release_saved_chrome(pid);
+        }
         self.closed.store(true, Ordering::SeqCst);
         if let Some(h) = self.auto_attach_task.lock().await.take() {
             h.abort();
@@ -1777,6 +1824,14 @@ impl PyTab {
             t.add_init_script(&script, isolated, world_name.as_deref())
                 .await
         })
+    }
+
+    fn remove_init_script<'py>(
+        &self,
+        py: Python<'py>,
+        identifier: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        fut!(py, self.inner, |t| t.remove_init_script(&identifier).await)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2276,6 +2331,16 @@ impl PyTab {
         fut!(py, self.inner, |t| t.swipe(x1, y1, x2, y2).await)
     }
 
+    #[pyo3(signature = (x, y))]
+    fn tap<'py>(&self, py: Python<'py>, x: f64, y: f64) -> PyResult<Bound<'py, PyAny>> {
+        fut!(py, self.inner, |t| t.tap(x, y).await)
+    }
+
+    #[pyo3(signature = (x1, y1, x2, y2))]
+    fn touch_swipe<'py>(&self, py: Python<'py>, x1: f64, y1: f64, x2: f64, y2: f64) -> PyResult<Bound<'py, PyAny>> {
+        fut!(py, self.inner, |t| t.touch_swipe(x1, y1, x2, y2).await)
+    }
+
     #[pyo3(signature = (selector, text, clear=false, timeout_ms=10000))]
     fn human_type<'py>(
         &self,
@@ -2452,15 +2517,107 @@ impl PyTab {
         fut!(py, self.inner, |t| t.clear_viewport().await)
     }
 
-    #[pyo3(signature = (user_agent, accept_language=None, platform=None))]
+    #[pyo3(signature = (user_agent, accept_language=None, platform=None, user_agent_metadata=None))]
     fn set_user_agent<'py>(
         &self,
         py: Python<'py>,
         user_agent: String,
         accept_language: Option<String>,
         platform: Option<String>,
+        user_agent_metadata: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        fut!(py, self.inner, |t| t.set_user_agent(&user_agent, accept_language.as_deref(), platform.as_deref()).await)
+        let meta = match user_agent_metadata {
+            Some(obj) if !obj.is_none() => Some(py_to_value(obj)?),
+            _ => None,
+        };
+        fut!(py, self.inner, |t| {
+            t.set_user_agent_with_metadata(
+                &user_agent,
+                accept_language.as_deref(),
+                platform.as_deref(),
+                meta.as_ref(),
+            )
+            .await
+        })
+    }
+
+    #[pyo3(signature = (enabled=true, *, max_touch_points=5, emit_touch_for_mouse=true, configuration="mobile".to_string()))]
+    fn set_touch_emulation<'py>(
+        &self,
+        py: Python<'py>,
+        enabled: bool,
+        max_touch_points: u32,
+        emit_touch_for_mouse: bool,
+        configuration: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        fut!(py, self.inner, |t| {
+            t.set_touch_emulation(enabled, max_touch_points, emit_touch_for_mouse, &configuration)
+                .await
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (*, width=412, height=915, scale=2.625, model="Pixel 8".to_string(), android_version="14".to_string(), max_touch_points=5, accept_language=None, emit_touch_for_mouse=true))]
+    fn emulate_android<'py>(
+        &self,
+        py: Python<'py>,
+        width: i64,
+        height: i64,
+        scale: f64,
+        model: String,
+        android_version: String,
+        max_touch_points: u32,
+        accept_language: Option<String>,
+        emit_touch_for_mouse: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        fut!(py, self.inner, |t| {
+            t.emulate_android(
+                width,
+                height,
+                scale,
+                &model,
+                &android_version,
+                max_touch_points,
+                accept_language.as_deref(),
+                emit_touch_for_mouse,
+            )
+            .await
+        })
+    }
+
+    fn clear_android_emulation<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        fut!(py, self.inner, |t| t.clear_android_emulation().await)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (*, width=393, height=852, scale=3.0, ios_version="18.3".to_string(), max_touch_points=5, accept_language=None, emit_touch_for_mouse=true))]
+    fn emulate_ios<'py>(
+        &self,
+        py: Python<'py>,
+        width: i64,
+        height: i64,
+        scale: f64,
+        ios_version: String,
+        max_touch_points: u32,
+        accept_language: Option<String>,
+        emit_touch_for_mouse: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        fut!(py, self.inner, |t| {
+            t.emulate_ios(
+                width,
+                height,
+                scale,
+                &ios_version,
+                max_touch_points,
+                accept_language.as_deref(),
+                emit_touch_for_mouse,
+            )
+            .await
+        })
+    }
+
+    fn clear_mobile_emulation<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        fut!(py, self.inner, |t| t.clear_android_emulation().await)
     }
 
     fn set_timezone<'py>(&self, py: Python<'py>, timezone_id: String) -> PyResult<Bound<'py, PyAny>> {
@@ -3327,6 +3484,67 @@ impl PyBrowser {
     #[getter]
     fn adblock_enabled(&self) -> bool {
         self.inner.adblock_enabled()
+    }
+
+    #[pyo3(signature = (*, frameless=false, icon=None, app_id=None, title=None, wait_ms=0))]
+    fn apply_window_chrome<'py>(
+        &self,
+        py: Python<'py>,
+        frameless: bool,
+        icon: Option<&Bound<'py, PyAny>>,
+        app_id: Option<String>,
+        title: Option<String>,
+        wait_ms: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let icon_path = py_to_opt_path(icon)?;
+        let opts = browser::WindowChromeOptions {
+            frameless,
+            icon_path,
+            app_id,
+            title,
+        };
+        let core = Arc::clone(&self.inner);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let pid = core.resolve_pid().await.unwrap_or(0);
+            if pid == 0 {
+                return if opts.is_empty() {
+                    Ok(0usize)
+                } else if let Some(ref p) = opts.icon_path {
+                    let t = p.trim();
+                    if !t.is_empty() && !std::path::Path::new(t).is_file() {
+                        Err(rt(DriverError::InvalidInput(format!(
+                            "Không tìm thấy file icon: {t}"
+                        ))))
+                    } else {
+                        Ok(0usize)
+                    }
+                } else {
+                    Ok(0usize)
+                };
+            }
+            let updated = tokio::task::spawn_blocking(move || {
+                browser::apply_window_chrome(pid, &opts, wait_ms)
+            })
+            .await
+            .map_err(|e| rt(DriverError::Io(format!("spawn_blocking lỗi: {e}"))))?
+            .map_err(|msg| rt(DriverError::InvalidInput(msg)))?;
+            Ok(updated)
+        })
+    }
+
+    fn restore_window_chrome<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let core = Arc::clone(&self.inner);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let Some(pid) = core.resolve_pid().await else {
+                return Ok(0usize);
+            };
+            let restored = tokio::task::spawn_blocking(move || {
+                browser::restore_window_chrome(pid)
+            })
+            .await
+            .map_err(|e| rt(DriverError::Io(format!("spawn_blocking lỗi: {e}"))))?;
+            Ok(restored)
+        })
     }
 
     fn adblock_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {

@@ -1017,6 +1017,46 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
+### Desktop & Mobile App Mode (`start_app`, `start_mobile_app`, `apply_desktop_mode`)
+
+Turn any URL into a standalone desktop or portrait Android/iOS mobile app window (`--app=`, zero tab bar or address bar) while preserving full `best-driver` stealth, profiles, and CDP control:
+- **Reversible UX guards (`isolated=True`, `world_name="__bd_app"`):** blocks browser context menus (preserving copy/paste inside inputs & selections) and browser shortcuts (`F5`, `F12`, `Ctrl+R/P/S/U`, `Ctrl+Shift+I/J/C`), converts `alert()`/`confirm()`/`prompt()` into Closed Shadow toasts, and restores everything cleanly via `await handle.restore()`.
+- **Native Rust Win32 chrome (Windows, safe no-op on macOS/Linux):** optional `frameless=True`, custom `.ico` `icon`, taskbar `app_id` (`PKEY_AppUserModel_ID`), and sticky `title` — all saved and restored cleanly.
+- **Version-matched Android & iOS mobile presets (`ANDROID_DEVICES`, `IOS_DEVICES`, `MOBILE_DEVICES`):** real touch emulation (`maxTouchPoints=5`, `tap()`, `touch_swipe()`), matching GREASE Client Hints (`Sec-CH-UA-Mobile: ?1`, `model`, `platformVersion`), and Web Worker `platform` parity (`workerConsistency` green).
+
+```python
+import asyncio
+import best_driver
+
+
+async def main() -> None:
+    # 1) Standalone Desktop App (optional Windows .ico icon & taskbar AppUserModelID)
+    async with await best_driver.start_app(
+        "https://example.com",
+        title="My Desktop App",
+        app_id="com.example.myapp",   # separates Windows taskbar icon/grouping from Chrome
+        # icon="assets/app.ico",      # optional Windows .ico file (user-provided)
+        size=(1100, 720),
+    ) as app:
+        await app.notify("Ready", "Desktop mode active", level="success")
+        # Switch live to a normal browser window sharing the same session:
+        # await app.switch_mode("browser", open_browser_window=True, close_previous=True)
+
+    # 2) Portrait Android or iOS Mobile App (boots blank data: URL so desktop UA never leaks)
+    async with await best_driver.start_mobile_app(
+        "https://bot-detector.rebrowser.net/",
+        device="pixel_8",             # Android: pixel_8, pixel_9_pro, galaxy_s24, galaxy_s24_ultra, android_compact
+                                      # iOS:     iphone_16, iphone_16_pro_max, iphone_15_pro, iphone_14, iphone_se
+        title="Pixel 8 Mobile App",
+    ) as mobile:
+        await mobile.tab.tap(200, 320)
+        await mobile.tab.touch_swipe(200, 600, 200, 220)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
 ### Verified Headless Benchmark (`bot.sannysoft.com`)
 
 Verified in `--headless=new` mode (`headless=True`) with strict CSS-class inspection (`failed` and `warn` counts across all 57 rows):
@@ -1159,6 +1199,7 @@ Safely removes stale `best_driver_profile_*` temporary directories (and optional
 | `tabs()` | `async () -> list[Tab]` | Lists all open `page` targets via `Target.getTargets`. |
 | `get()` | `async (url, new_tab=False, wait_until="load", new_window=False) -> Tab` | Navigates the main tab (or a new tab/window when `new_tab=True` or `new_window=True`) to `url`. |
 | `new_context()` | `async (proxy=None, ..., viewport=None, locale=None, timezone=None, extra_headers=None, adblock=None) -> BrowserContext` | Creates an isolated incognito context with separate cookies, storage, proxy, adblock override, and emulation overrides. |
+| `apply_window_chrome()` / `restore_window_chrome()` | `async (*, frameless=False, icon=None, app_id=None, title=None, wait_ms=0) -> int` / `async () -> int` | *(Windows)* Customizes native Win32 chrome (`WS_CAPTION` strip, `.ico` via `LoadImageW`, `PKEY_AppUserModel_ID`, title) and restores original state (safe no-op returning `0` on macOS/Linux). |
 | `stop()` | `async () -> None` | Sends graceful `Browser.close` (up to 1.5s wait), then kills and reaps the child process (or disconnects cleanly when detached). |
 | Context manager | `async with await best_driver.start() as browser:` | Automatically calls `await browser.stop()` on block exit. |
 
@@ -1213,7 +1254,7 @@ Safely removes stale `best_driver_profile_*` temporary directories (and optional
 | :--- | :--- | :--- |
 | `target_id`, `session_id` | `str` (properties) | Target ID and flattened CDP `sessionId`. |
 | `frame_id`, `proxy`, `context_id` | `Optional[str]` (properties) | In-process iframe ID, inherited proxy URL, and owning `BrowserContext` ID. |
-| `add_init_script()` | `async (script, isolated=False, world_name=None) -> str` | Injects JS via `Page.addScriptToEvaluateOnNewDocument` before any page script executes (`isolated=True` executes inside a stealth V8 `worldName`). |
+| `add_init_script()` / `remove_init_script()` | `async (script, isolated=False, world_name=None) -> str` / `async (identifier: str) -> None` | Injects or removes persistent JS via `Page.addScriptToEvaluateOnNewDocument` / `Page.removeScriptToEvaluateOnNewDocument` (`isolated=True` executes inside a stealth V8 `worldName`). |
 | `highlight()` | `async (target, *, mode="cdp", color=None, outline_color=None, label=None, duration_ms=0) -> None` | Visually highlights a selector (piercing Closed Shadow DOM) or rect `(x, y, w, h)` using Level 2 zero-DOM CDP `Overlay` (`mode="cdp"`) or Level 1 60fps strict-CSP-safe (`adoptedStyleSheets`) Closed `#shadow-root` with live scroll tracking (`mode="shadow"`). |
 | `draw_hud()` | `async (content, *, html=False, position="top-right", theme="dark", accent=None, style=None) -> None` | Draws or updates a click-through floating HUD badge/panel inside an Isolated World + Closed `#shadow-root` (`adoptedStyleSheets`, 5 themes + custom `accent` & `style: str \| dict`, zero Main World touch). |
 | `toast()` | `async (message, *, level="info", duration_ms=3000, position="top-right", theme="dark", accent=None, icon=None, style=None) -> None` | Shows a stacked, auto-dismissing toast (`level`: `"info"`/`"success"`/`"warn"`/`"error"`; `theme`: `"dark"`/`"light"`/`"glass"`/`"minimal"`/`"neon"`; plus custom `accent`, `icon`, CSS `str` or `dict` `style`) inside Closed `#shadow-root` (`adoptedStyleSheets`, strict-CSP safe). |
@@ -1272,7 +1313,7 @@ Safely removes stale `best_driver_profile_*` temporary directories (and optional
 | `click_text()` | `async (text: str, exact: bool = False, timeout_ms: int = 10000) -> None` | Finds deepest visible element (including Shadow DOM) matching `text` and clicks. |
 | `mouse_move()` / `mouse_click()` | `async (x: float, y: float, ...) -> None` | Coordinate-based Bezier move and click. |
 | `hover()` / `drag()` | `async (selector, ...) -> None` | Hover over element or drag from `from_selector` to `to_selector`. |
-| `swipe()` | `async (x1: float, y1: float, x2: float, y2: float) -> None` | Smooth S-curve drag gesture for sliders. |
+| `swipe()` / `tap()` / `touch_swipe()` | `async (x1, y1, x2, y2)` / `async (x, y)` / `async (x1, y1, x2, y2)` | Smooth S-curve mouse drag for sliders, or real mobile `Input.dispatchTouchEvent` tap and S-curve touch swipe. |
 | `human_type()` | `async (selector: str, text: str, clear: bool = False, timeout_ms: int = 10000) -> None` | Biological cadence typing with word and punctuation pauses. |
 | `send_keys()` / `type_text()` | `async (..., delay_ms: int = 60, ...) -> None` | Character-by-character typing with jitter. |
 | `fill()` / `focus()` / `clear()` | `async (selector: str, ...) -> None` | Fast paste fill, focus, or select-all + Backspace clear. |
@@ -1294,7 +1335,8 @@ Safely removes stale `best_driver_profile_*` temporary directories (and optional
 | `storage_get()` / `storage_set()` / `storage_clear()` | `async (..., session: bool = False) -> ...` | `localStorage` and `sessionStorage` manipulation. |
 | `set_viewport()` / `clear_viewport()` | `async (width, height, scale=1.0, mobile=False) -> None` | Device viewport metrics override and reset. |
 | `get_window_bounds()` / `set_window_bounds()` | `async () -> dict` / `async (width=None, height=None, left=None, top=None, state=None) -> None` | Reads or updates real OS window geometry and state (`normal`, `minimized`, `maximized`, `fullscreen`). |
-| `set_user_agent()` / `set_timezone()` / `set_locale()` / `set_geolocation()` | `async (...) -> None` | Emulation overrides for UA, timezone, locale, and coordinates. |
+| `set_user_agent()` / `set_timezone()` / `set_locale()` / `set_geolocation()` | `async (..., user_agent_metadata=None)` / `async (...) -> None` | Emulation overrides for UA (+ optional Client Hints `userAgentMetadata`), timezone, locale, and coordinates. |
+| `set_touch_emulation()` / `emulate_android()` / `emulate_ios()` / `clear_mobile_emulation()` | `async (...) -> None` | Enables/disables CDP touch emulation (`maxTouchPoints`), version-matched Android Chrome or iOS Safari mobile emulation (with Web Worker `platform` parity), and reversible reset to desktop. |
 | `grant_permissions()` | `async (permissions: Sequence[str], origin: Optional[str] = None) -> None` | Grants context-scoped browser permissions (`notifications`, `clipboard-read`, `clipboard-write`, `camera`, `microphone`, `geolocation`). |
 | `auto_dialog()` / `handle_dialog()` | `(accept=True, prompt_text=None)` / `async (...)` | Synchronous auto-handler toggle or one-shot JS dialog response. |
 | `screenshot()` | `async (file_path=None, full_page=False, format="png", quality=None, selector=None) -> bytes` | PNG/JPEG/WEBP capture of viewport, full document, or element clip. |

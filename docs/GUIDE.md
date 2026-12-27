@@ -36,6 +36,7 @@ Practical deep-dive guide for advanced production patterns in `best-driver`:
   - [4.2 Usage with `start()`, `BrowserPool`, and Shared Profiles](#42-usage-with-start-browserpool-and-shared-profiles)
   - [4.3 Stealth Isolated World JS (`evaluate` & `add_init_script` with `isolated=True`)](#43-stealth-isolated-world-js-evaluate--add_init_script-with-isolatedtrue)
   - [4.4 Drawing on Pages: Level 1 (`mode="shadow"` / `draw_hud`) vs. Level 2 (`mode="cdp"`)](#44-drawing-on-pages-level-1-modeshadow--draw_hud-vs-level-2-modecdp)
+  - [4.5 Desktop & Mobile App Mode (`start_app`, `start_mobile_app`, Android/iOS & Win32 Chrome)](#45-desktop--mobile-app-mode-start_app-start_mobile_app-androidios--win32-chrome)
 - [5. Hybrid Browser → `http_tls` Session Handoff (`tab.tls_session()`)](#5-hybrid-browser--http_tls-session-handoff-tabtls_session)
   - [5.1 Browser Login / Challenge Once → Burst API Calls at 200–350 req/s](#51-browser-login--challenge-once--burst-api-calls-at-200350-reqs)
   - [5.2 Bi-Directional Cookie Sync & JA4 Parity Notes](#52-bi-directional-cookie-sync--ja4-parity-notes)
@@ -718,6 +719,57 @@ await tab.highlight(
 
 ---
 
+### 4.5 Desktop & Mobile App Mode (`start_app`, `start_mobile_app`, Android/iOS & Win32 Chrome)
+
+Use `best_driver.start_app()` / `best_driver.start_mobile_app()` (or attach to an existing tab via `best_driver.apply_desktop_mode()`) to run Chromium as a standalone desktop or portrait mobile app window (`--app=`, zero tab bar or address bar) while retaining full stealth, profiles, and CDP control.
+
+```python
+import asyncio
+import best_driver
+
+
+async def main() -> None:
+    # Standalone Desktop App (Windows: optional custom .ico + AUMID taskbar identity)
+    async with await best_driver.start_app(
+        "https://example.com",
+        title="My Desktop App",
+        app_id="com.example.myapp",    # separates taskbar grouping/icon from Chrome on Windows
+        # icon="assets/my_app.ico",    # user-provided .ico path (no-op on macOS/Linux)
+        size=(1100, 720),
+        context_menu="block",          # blocks Chrome context menu; keeps copy/paste in inputs
+        block_shortcuts=True,          # blocks F5, F12, Ctrl+R/P/S/U, Ctrl+Shift+I/J/C
+        dialogs="toast",               # routes alert()/confirm()/prompt() into Closed Shadow toasts
+    ) as app:
+        await app.notify("App Ready", "Running in standalone app mode", level="success")
+        # Live toggle back to regular browser mode (keeps session live):
+        # await app.switch_mode("browser", open_browser_window=True, close_previous=True)
+
+    # Standalone Portrait Mobile App (Android or iOS)
+    async with await best_driver.start_mobile_app(
+        "https://bot-detector.rebrowser.net/",
+        device="pixel_8",              # Android: pixel_8, pixel_9_pro, galaxy_s24, galaxy_s24_ultra, android_compact
+                                       # iOS:     iphone_16, iphone_16_pro_max, iphone_15_pro, iphone_14, iphone_se
+        title="Android Pixel 8",
+    ) as mobile:
+        await mobile.tab.tap(200, 320)
+        await mobile.tab.touch_swipe(200, 620, 200, 200)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+**Design & Stealth Notes:**
+- **Zero Main World Pollution:** context-menu and shortcut guards live inside an isolated V8 world (`world_name="__bd_app"`), never touching Main World globals. `await handle.restore()` removes the persistent init script (`tab.remove_init_script()`), detaches live listeners, restores Win32 chrome, and clears mobile emulation.
+- **Custom Icon (`icon=`) & Taskbar Identity (`app_id=`):** `best-driver` ships with zero extra image dependencies — users pass their own `.ico` path (`icon="path/to/app.ico"`). On Windows, `apply_window_chrome()` pre-validates the `.ico` atomically via `LoadImageW`, applies `WM_SETICON` (small + large) and `PKEY_AppUserModel_ID`, and destroys owned `HICON`s on restore/`stop()`/`Drop`. Pair `icon=` with `app_id="com.yourorg.app"` so Windows Explorer groups your app separately from Chrome.
+- **`frameless=True` Stealth Footgun:** stripping `WS_CAPTION | WS_THICKFRAME` sets `outerHeight - innerHeight == 0`. Keep `frameless=False` (default `--app=` thin titlebar, `39px` delta) on strict anti-bot sites; reserve `frameless=True` for internal/custom desktop UIs.
+- **Android vs. iOS Parity:**
+  - **Android (`pixel_8`, `galaxy_s24`, ...):** highest stealth parity on Chromium (same Blink/V8 engine, authentic reduced UA `Android 10; K`, live-matched Chrome version & GREASE Client Hints, `Sec-CH-UA-Mobile: ?1`, `navigator.maxTouchPoints == 5`, and Web Worker `platform = "Linux armv81"` sync).
+  - **iOS (`iphone_16`, `iphone_16_pro_max`, ...):** sets iOS Safari UA, `navigator.platform = "iPhone"` (including Web Workers), touch events, and cleanly deletes `Navigator.prototype.deviceMemory` & `window.chrome` so modern anti-bots (`Rebrowser`, `BotD`, `BrowserScan`, `deviceandbrowserinfo`, `CreepJS`) pass cleanly. Note that Chromium's Blink engine still differs from native iOS WebKit at deep hardware/CSS levels, so prefer Android presets for maximum anti-bot stealth.
+- **Interactive Demo:** see [`examples/desktop_app_demo.py`](../examples/desktop_app_demo.py) (`--site`, `--mobile [preset]`, `--frameless`).
+
+---
+
 ## 5. Hybrid Browser → `http_tls` Session Handoff (`tab.tls_session()`)
 
 Install the optional Rust BoringSSL HTTP bridge with `pip install "best-driver[tls]"`.
@@ -905,6 +957,19 @@ Beyond `BrowserPool` (recommended for most workloads), `best-driver`'s Rust core
 | `tab.draw_hud(...)` | `(content, *, html=False, position="top-right", theme="dark", accent=None, style=None)` | Draws or updates a strict-CSP-safe (`adoptedStyleSheets`) floating HUD badge/panel inside Closed Shadow DOM (`theme`: `"dark"`/`"light"`/`"glass"`/`"minimal"`/`"neon"`, custom `accent`, CSS `str` or `dict` `style`). |
 | `tab.toast(...)` | `(message, *, level="info", duration_ms=3000, position="top-right", theme="dark", accent=None, icon=None, style=None)` | Shows a stacked, auto-dismissing toast notification inside Closed Shadow DOM (`level`: `"info"`/`"success"`/`"warn"`/`"error"`, `theme`: `"dark"`/`"light"`/`"glass"`/`"minimal"`/`"neon"`, custom `accent`, `icon`, CSS `str` or `dict` `style`). |
 | `tab.clear_overlay(...)` | `(mode="all")` | Clears `"cdp"` (calls `Overlay.hideHighlight` + `Overlay.disable`), `"shadow"` (removes Closed Shadow host), or `"all"`. |
+| `tab.remove_init_script(...)` | `(identifier)` | Removes a persistent init script previously registered via `tab.add_init_script(...)`. |
+
+### Desktop & Mobile App Mode (`desktop.py`, `Tab`, `Browser`)
+
+| API | Signature | Description |
+| :--- | :--- | :--- |
+| `best_driver.start_app(...)` | `(url, *, opts=None, title=None, icon=None, app_id=None, size=(1100, 720), frameless=False, mobile=None, ...)` | Launches standalone `--app=` Chromium window, applies `DesktopOptions` & Win32 chrome, returns `DesktopHandle`. |
+| `best_driver.start_mobile_app(...)` | `(url, *, device="pixel_8", ...)` | Portrait Android/iOS mobile app launcher (`device`: any key in `ANDROID_DEVICES` / `IOS_DEVICES` / `MOBILE_DEVICES`, `"android"`, `"ios"`, or `MobileDevice`). |
+| `best_driver.apply_desktop_mode(...)` | `(tab, opts=None, *, browser=None, mode="browser", **overrides)` | Attaches reversible desktop/mobile app mode to an existing `Tab` and returns `DesktopHandle`. |
+| `handle.restore()` / `handle.switch_mode(...)` | `async ()` / `async ("browser" \| "app", *, open_browser_window=False, close_previous=False)` | Cleanly undoes guards/chrome/mobile emulation, or transitions live between app and regular browser modes. |
+| `tab.emulate_android(...)` / `tab.emulate_ios(...)` / `tab.clear_mobile_emulation()` | `async (...) -> None` | Direct CDP Android Chrome or iOS Safari emulation (screen/DPR, touch, UA/Client Hints, Web Worker `platform`) and clean reset. |
+| `tab.tap(...)` / `tab.touch_swipe(...)` / `tab.set_touch_emulation(...)` | `async (...) -> None` | Native `Input.dispatchTouchEvent` tap/swipe and `Emulation.setTouchEmulationEnabled` control. |
+| `browser.apply_window_chrome(...)` / `browser.restore_window_chrome()` | `async (*, frameless=False, icon=None, app_id=None, title=None, wait_ms=0) -> int` | *(Windows)* Native Rust Win32 chrome customization and restore (safe no-op returning `0` on macOS/Linux). |
 
 ### `BrowserPool(...)` / `run_parallel(items, fn, ...)`
 

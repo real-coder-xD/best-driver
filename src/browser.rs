@@ -533,6 +533,122 @@ pub fn build_headless_ua_override(
     }))
 }
 
+/// Builds authentic `Emulation.setUserAgentOverride` parameters for an Android Chrome mobile
+/// device derived from the live Chromium build version (`Browser.getVersion().product`).
+///
+/// Uses Chrome 110+ reduced Android UA (`Android 10; K`, `Chrome/<major>.0.0.0 Mobile`) paired
+/// with matching GREASE brand permutation, `navigator.platform = "Linux armv81"`, and full
+/// high-entropy `userAgentMetadata` (`mobile: true`, `platform: "Android"`, `platformVersion`,
+/// `model`) so UA, Client Hints, and V8/TLS build version stay consistent.
+pub fn build_android_ua_override(
+    product: Option<&str>,
+    model: &str,
+    android_version: &str,
+    accept_language: Option<&str>,
+) -> Value {
+    let full_ver = product
+        .and_then(extract_product_version)
+        .unwrap_or_else(|| "130.0.0.0".to_string());
+    let major_str = full_ver.split('.').next().unwrap_or("130").to_string();
+    let major_num = major_str.parse::<u32>().unwrap_or(130);
+
+    let (grease_brand, grease_ver, order) = chromium_grease_and_order(major_num);
+    let grease_full = format!("{grease_ver}.0.0.0");
+    let primary_brand = if product.map(|p| p.contains("Edg")).unwrap_or(false) {
+        "Microsoft Edge"
+    } else {
+        "Google Chrome"
+    };
+
+    let base_brands = [
+        (grease_brand.as_str(), grease_ver, grease_full.as_str()),
+        ("Chromium", major_str.as_str(), full_ver.as_str()),
+        (primary_brand, major_str.as_str(), full_ver.as_str()),
+    ];
+    let mut ordered_brands = [("", "", ""); 3];
+    for (slot, &pos) in order.iter().enumerate() {
+        ordered_brands[pos] = base_brands[slot];
+    }
+
+    let brands_json: Vec<Value> = ordered_brands
+        .iter()
+        .map(|(b, v, _)| json!({ "brand": b, "version": v }))
+        .collect();
+    let full_list_json: Vec<Value> = ordered_brands
+        .iter()
+        .map(|(b, _, fv)| json!({ "brand": b, "version": fv }))
+        .collect();
+
+    let v_trim = android_version.trim();
+    let platform_ver = match v_trim.matches('.').count() {
+        0 if !v_trim.is_empty() => format!("{v_trim}.0.0"),
+        1 => format!("{v_trim}.0"),
+        _ if !v_trim.is_empty() => v_trim.to_string(),
+        _ => "14.0.0".to_string(),
+    };
+    let clean_model = model.trim();
+    let ua = format!(
+        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major_str}.0.0.0 Mobile Safari/537.36"
+    );
+
+    let mut params = serde_json::Map::new();
+    params.insert("userAgent".into(), json!(ua));
+    params.insert("platform".into(), json!("Linux armv81"));
+    if let Some(lang) = accept_language {
+        let clean_lang: Vec<&str> = lang
+            .split(',')
+            .map(|tok| tok.split(';').next().unwrap_or("").trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !clean_lang.is_empty() {
+            params.insert("acceptLanguage".into(), json!(clean_lang.join(",")));
+        }
+    }
+    params.insert(
+        "userAgentMetadata".into(),
+        json!({
+            "brands": brands_json,
+            "fullVersionList": full_list_json,
+            "fullVersion": full_ver,
+            "platform": "Android",
+            "platformVersion": platform_ver,
+            "architecture": "",
+            "model": clean_model,
+            "mobile": true,
+            "bitness": "",
+            "wow64": false
+        }),
+    );
+    Value::Object(params)
+}
+
+/// Builds `Emulation.setUserAgentOverride` parameters for an iPhone iOS Safari mobile device.
+///
+/// Sets iOS Safari `User-Agent`, `navigator.platform = "iPhone"`, and optional sanitized
+/// `acceptLanguage`. Omits `userAgentMetadata` to avoid advertising Chromium/Windows Client Hints.
+pub fn build_ios_ua_override(ios_version: &str, accept_language: Option<&str>) -> Value {
+    let raw = ios_version.trim();
+    let v_dot = if raw.is_empty() { "18.3" } else { raw };
+    let v_us = v_dot.replace('.', "_");
+    let ua = format!(
+        "Mozilla/5.0 (iPhone; CPU iPhone OS {v_us} like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{v_dot} Mobile/15E148 Safari/604.1"
+    );
+    let mut params = serde_json::Map::new();
+    params.insert("userAgent".into(), json!(ua));
+    params.insert("platform".into(), json!("iPhone"));
+    if let Some(lang) = accept_language {
+        let clean_lang: Vec<&str> = lang
+            .split(',')
+            .map(|tok| tok.split(';').next().unwrap_or("").trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !clean_lang.is_empty() {
+            params.insert("acceptLanguage".into(), json!(clean_lang.join(",")));
+        }
+    }
+    Value::Object(params)
+}
+
 /// Derives the matching `http_tls` BoringSSL impersonation preset (e.g. `chrome_157`, `chrome_149_macos`, `edge_148`)
 /// from the live Chromium `User-Agent` and platform string.
 pub fn derive_tls_preset(ua: &str, platform: &str) -> String {
@@ -599,10 +715,83 @@ fn merge_browser_args(mut base: Vec<String>, extras: Option<Vec<String>>) -> Vec
     base
 }
 
+/// Options for customizing native OS window chrome on a Chromium browser process.
+///
+/// On Windows this applies `frameless`, custom `.ico` icon, `AppUserModelID`, and window title
+/// via raw Win32/COM FFI (`user32`, `shell32`, `ole32`) with original state saved for clean restore.
+/// On non-Windows platforms all chrome operations are safe no-ops returning `Ok(0)`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WindowChromeOptions {
+    pub frameless: bool,
+    pub icon_path: Option<String>,
+    pub app_id: Option<String>,
+    pub title: Option<String>,
+}
+
+impl WindowChromeOptions {
+    pub fn is_empty(&self) -> bool {
+        !self.frameless
+            && self.icon_path.as_deref().map(str::trim).unwrap_or("").is_empty()
+            && self.app_id.as_deref().map(str::trim).unwrap_or("").is_empty()
+            && self.title.as_deref().is_none()
+    }
+}
+
+pub(crate) const WIN_WS_CAPTION: isize = 0x00C0_0000;
+pub(crate) const WIN_WS_THICKFRAME: isize = 0x0004_0000;
+
+/// Removes title-bar (`WS_CAPTION`) and sizing-frame (`WS_THICKFRAME`) flags from a Win32 style mask.
+pub(crate) fn compute_frameless_style(style: isize) -> isize {
+    style & !(WIN_WS_CAPTION | WIN_WS_THICKFRAME)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn apply_window_chrome(
+    pid: u32,
+    opts: &WindowChromeOptions,
+    wait_ms: u64,
+) -> Result<usize, String> {
+    win32_cloak::apply_window_chrome(pid, opts, wait_ms)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn apply_window_chrome(
+    _pid: u32,
+    opts: &WindowChromeOptions,
+    _wait_ms: u64,
+) -> Result<usize, String> {
+    if let Some(ref icon) = opts.icon_path {
+        let trimmed = icon.trim();
+        if !trimmed.is_empty() && !std::path::Path::new(trimmed).is_file() {
+            return Err(format!("Không tìm thấy file icon: {trimmed}"));
+        }
+    }
+    Ok(0)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn restore_window_chrome(pid: u32) -> usize {
+    win32_cloak::restore_window_chrome(pid)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn restore_window_chrome(_pid: u32) -> usize {
+    0
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn release_saved_chrome(pid: u32) {
+    win32_cloak::release_saved_chrome(pid);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn release_saved_chrome(_pid: u32) {}
+
 #[cfg(target_os = "windows")]
 #[allow(clippy::upper_case_acronyms)]
 pub(crate) mod win32_cloak {
-    use std::collections::HashSet;
+    use super::{compute_frameless_style, WindowChromeOptions};
+    use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -615,6 +804,7 @@ pub(crate) mod win32_cloak {
     type HRESULT = i32;
     type EnumWindowsProc = unsafe extern "system" fn(HWND, LPARAM) -> BOOL;
 
+    const GWL_STYLE: i32 = -16;
     const GWL_EXSTYLE: i32 = -20;
     const WS_EX_TRANSPARENT: isize = 0x0000_0020;
     const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
@@ -625,9 +815,24 @@ pub(crate) mod win32_cloak {
     const HWND_BOTTOM: HWND = 1isize as HWND;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_FRAMECHANGED: u32 = 0x0020;
     const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
+
+    const IMAGE_ICON: u32 = 1;
+    const LR_LOADFROMFILE: u32 = 0x0010;
+    const WM_GETICON: u32 = 0x007F;
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    const SM_CXICON: i32 = 11;
+    const SM_CYICON: i32 = 12;
+    const SM_CXSMICON: i32 = 49;
+    const SM_CYSMICON: i32 = 50;
+    const SMTO_ABORTIFHUNG: u32 = 0x0002;
+    const VT_EMPTY: u16 = 0;
+    const VT_LPWSTR: u16 = 31;
 
     const CLSCTX_INPROC_SERVER: DWORD = 0x1;
     const COINIT_APARTMENTTHREADED: DWORD = 0x2;
@@ -694,6 +899,56 @@ pub(crate) mod win32_cloak {
         data3: 0x11D0,
         data4: [0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90],
     };
+    // IID_IPropertyStore = {886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}
+    const IID_IPROPERTY_STORE: GUID = GUID {
+        data1: 0x886D_8EEB,
+        data2: 0x8CF2,
+        data3: 0x4446,
+        data4: [0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99],
+    };
+    // PKEY_AppUserModel_ID = {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, pid = 5
+    const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID {
+            data1: 0x9F4C_2855,
+            data2: 0x9F79,
+            data3: 0x4B39,
+            data4: [0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3],
+        },
+        pid: 5,
+    };
+
+    #[repr(C)]
+    struct PROPERTYKEY {
+        fmtid: GUID,
+        pid: DWORD,
+    }
+
+    // Matches Windows SDK PROPVARIANT layout: 16 bytes on x86, 24 bytes on x64.
+    #[repr(C)]
+    struct PROPVARIANT {
+        vt: u16,
+        w_reserved1: u16,
+        w_reserved2: u16,
+        w_reserved3: u16,
+        data: [usize; 2],
+    }
+
+    #[repr(C)]
+    struct IPropertyStoreVtbl {
+        query_interface: unsafe extern "system" fn(*mut IPropertyStore, *const GUID, *mut *mut c_void) -> HRESULT,
+        add_ref: unsafe extern "system" fn(*mut IPropertyStore) -> u32,
+        release: unsafe extern "system" fn(*mut IPropertyStore) -> u32,
+        get_count: unsafe extern "system" fn(*mut IPropertyStore, *mut DWORD) -> HRESULT,
+        get_at: unsafe extern "system" fn(*mut IPropertyStore, DWORD, *mut PROPERTYKEY) -> HRESULT,
+        get_value: unsafe extern "system" fn(*mut IPropertyStore, *const PROPERTYKEY, *mut PROPVARIANT) -> HRESULT,
+        set_value: unsafe extern "system" fn(*mut IPropertyStore, *const PROPERTYKEY, *const PROPVARIANT) -> HRESULT,
+        commit: unsafe extern "system" fn(*mut IPropertyStore) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct IPropertyStore {
+        vtbl: *const IPropertyStoreVtbl,
+    }
 
     #[repr(C)]
     struct ITaskbarListVtbl {
@@ -750,6 +1005,37 @@ pub(crate) mod win32_cloak {
         fn GetWindowLongW(hwnd: HWND, n_index: i32) -> i32;
         #[cfg(target_pointer_width = "32")]
         fn SetWindowLongW(hwnd: HWND, n_index: i32, dw_new_long: i32) -> i32;
+        fn LoadImageW(
+            h_inst: *mut c_void,
+            name: *const u16,
+            img_type: u32,
+            cx: i32,
+            cy: i32,
+            fu_load: u32,
+        ) -> *mut c_void;
+        fn DestroyIcon(h_icon: *mut c_void) -> BOOL;
+        fn GetSystemMetrics(n_index: i32) -> i32;
+        fn SendMessageTimeoutW(
+            hwnd: HWND,
+            msg: u32,
+            w_param: usize,
+            l_param: isize,
+            fu_flags: u32,
+            u_timeout: u32,
+            lpdw_result: *mut usize,
+        ) -> isize;
+        fn GetWindowTextLengthW(hwnd: HWND) -> i32;
+        fn GetWindowTextW(hwnd: HWND, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn SetWindowTextW(hwnd: HWND, lp_string: *const u16) -> BOOL;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetPropertyStoreForWindow(
+            hwnd: HWND,
+            riid: *const GUID,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT;
     }
 
     #[link(name = "kernel32")]
@@ -942,6 +1228,33 @@ pub(crate) mod win32_cloak {
             riid: *const GUID,
             ppv: *mut *mut c_void,
         ) -> HRESULT;
+        fn CoTaskMemAlloc(cb: usize) -> *mut c_void;
+        fn CoTaskMemFree(pv: *mut c_void);
+        fn PropVariantClear(pvar: *mut PROPVARIANT) -> HRESULT;
+    }
+
+    #[inline]
+    unsafe fn get_style(hwnd: HWND) -> isize {
+        #[cfg(target_pointer_width = "64")]
+        {
+            GetWindowLongPtrW(hwnd, GWL_STYLE)
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            GetWindowLongW(hwnd, GWL_STYLE) as isize
+        }
+    }
+
+    #[inline]
+    unsafe fn set_style(hwnd: HWND, style: isize) {
+        #[cfg(target_pointer_width = "64")]
+        {
+            let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            let _ = SetWindowLongW(hwnd, GWL_STYLE, style as i32);
+        }
     }
 
     #[inline]
@@ -1199,6 +1512,445 @@ pub(crate) mod win32_cloak {
     impl Drop for CloakWatcher {
         fn drop(&mut self) {
             self.stop();
+        }
+    }
+
+    struct SavedWindowChrome {
+        pid: u32,
+        orig_style: Option<isize>,
+        orig_title: Option<Vec<u16>>,
+        orig_icon_small: Option<isize>,
+        orig_icon_big: Option<isize>,
+        owned_icon_small: isize,
+        owned_icon_big: isize,
+        app_id_saved: bool,
+        orig_app_id: Option<Vec<u16>>,
+    }
+
+    impl SavedWindowChrome {
+        fn destroy_owned_icons(&mut self) {
+            unsafe {
+                if self.owned_icon_small != 0 {
+                    let _ = DestroyIcon(self.owned_icon_small as *mut c_void);
+                    self.owned_icon_small = 0;
+                }
+                if self.owned_icon_big != 0 {
+                    let _ = DestroyIcon(self.owned_icon_big as *mut c_void);
+                    self.owned_icon_big = 0;
+                }
+            }
+        }
+    }
+
+    static SAVED_CHROME: OnceLock<StdMutex<HashMap<isize, SavedWindowChrome>>> = OnceLock::new();
+
+    fn saved_chrome() -> &'static StdMutex<HashMap<isize, SavedWindowChrome>> {
+        SAVED_CHROME.get_or_init(|| StdMutex::new(HashMap::new()))
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        let mut w: Vec<u16> = s.encode_utf16().collect();
+        w.push(0);
+        w
+    }
+
+    unsafe fn send_msg_timeout(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> Option<usize> {
+        let mut result: usize = 0;
+        let ok = SendMessageTimeoutW(hwnd, msg, wparam, lparam, SMTO_ABORTIFHUNG, 500, &mut result);
+        if ok != 0 { Some(result) } else { None }
+    }
+
+    unsafe fn read_window_title(hwnd: HWND) -> Vec<u16> {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return vec![0];
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        buf.truncate((copied.max(0) as usize) + 1);
+        if let Some(last) = buf.last_mut() {
+            *last = 0;
+        }
+        buf
+    }
+
+    unsafe fn wide_ptr_to_vec(ptr: *const u16) -> Option<Vec<u16>> {
+        if ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 && len < 1024 {
+            len += 1;
+        }
+        let mut out = Vec::with_capacity(len + 1);
+        out.extend_from_slice(std::slice::from_raw_parts(ptr, len));
+        out.push(0);
+        Some(out)
+    }
+
+    fn propvariant_empty() -> PROPVARIANT {
+        PROPVARIANT {
+            vt: VT_EMPTY,
+            w_reserved1: 0,
+            w_reserved2: 0,
+            w_reserved3: 0,
+            data: [0, 0],
+        }
+    }
+
+    unsafe fn propvariant_lpwstr(wide: &[u16]) -> Option<PROPVARIANT> {
+        let bytes = wide.len().checked_mul(std::mem::size_of::<u16>())?;
+        let mem = CoTaskMemAlloc(bytes) as *mut u16;
+        if mem.is_null() {
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), mem, wide.len());
+        Some(PROPVARIANT {
+            vt: VT_LPWSTR,
+            w_reserved1: 0,
+            w_reserved2: 0,
+            w_reserved3: 0,
+            data: [mem as usize, 0],
+        })
+    }
+
+    struct ComGuard {
+        inited: bool,
+    }
+
+    impl ComGuard {
+        unsafe fn new() -> Self {
+            let hr = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+            Self {
+                inited: hr == 0 || hr == 1,
+            }
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.inited {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    unsafe fn load_icon_pair(wicon: &[u16]) -> Result<(isize, isize), String> {
+        let cx_sm = GetSystemMetrics(SM_CXSMICON).max(16);
+        let cy_sm = GetSystemMetrics(SM_CYSMICON).max(16);
+        let cx_lg = GetSystemMetrics(SM_CXICON).max(32);
+        let cy_lg = GetSystemMetrics(SM_CYICON).max(32);
+        let h_sm = LoadImageW(
+            std::ptr::null_mut(),
+            wicon.as_ptr(),
+            IMAGE_ICON,
+            cx_sm,
+            cy_sm,
+            LR_LOADFROMFILE,
+        );
+        let h_lg = LoadImageW(
+            std::ptr::null_mut(),
+            wicon.as_ptr(),
+            IMAGE_ICON,
+            cx_lg,
+            cy_lg,
+            LR_LOADFROMFILE,
+        );
+        if h_sm.is_null() && h_lg.is_null() {
+            return Err("LoadImageW không load được file icon (.ico)".to_string());
+        }
+        Ok((h_sm as isize, h_lg as isize))
+    }
+
+    unsafe fn destroy_icon_pair(pair: (isize, isize)) {
+        if pair.0 != 0 {
+            let _ = DestroyIcon(pair.0 as *mut c_void);
+        }
+        if pair.1 != 0 {
+            let _ = DestroyIcon(pair.1 as *mut c_void);
+        }
+    }
+
+    unsafe fn set_window_app_id(
+        hwnd: HWND,
+        new_id: Option<&[u16]>,
+        capture_orig: bool,
+    ) -> Option<Option<Vec<u16>>> {
+        let mut raw_store: *mut c_void = std::ptr::null_mut();
+        let mut orig: Option<Option<Vec<u16>>> = None;
+
+        if SHGetPropertyStoreForWindow(hwnd, &IID_IPROPERTY_STORE, &mut raw_store) >= 0
+            && !raw_store.is_null()
+        {
+            let store = raw_store as *mut IPropertyStore;
+            if capture_orig {
+                let mut cur = propvariant_empty();
+                if ((*(*store).vtbl).get_value)(store, &PKEY_APP_USER_MODEL_ID, &mut cur) >= 0 {
+                    let saved = if cur.vt == VT_LPWSTR && cur.data[0] != 0 {
+                        wide_ptr_to_vec(cur.data[0] as *const u16)
+                    } else {
+                        None
+                    };
+                    let _ = PropVariantClear(&mut cur);
+                    orig = Some(saved);
+                }
+            }
+            let pv = match new_id {
+                Some(w) => propvariant_lpwstr(w).unwrap_or_else(propvariant_empty),
+                None => propvariant_empty(),
+            };
+            if ((*(*store).vtbl).set_value)(store, &PKEY_APP_USER_MODEL_ID, &pv) >= 0 {
+                let _ = ((*(*store).vtbl).commit)(store);
+            }
+            if pv.vt == VT_LPWSTR && pv.data[0] != 0 {
+                CoTaskMemFree(pv.data[0] as *mut c_void);
+            }
+            let _ = ((*(*store).vtbl).release)(store);
+        }
+
+        orig
+    }
+
+    pub fn apply_window_chrome(
+        pid: u32,
+        opts: &WindowChromeOptions,
+        wait_ms: u64,
+    ) -> Result<usize, String> {
+        if opts.is_empty() {
+            return Ok(0);
+        }
+        let icon_wide = match opts.icon_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(path) => {
+                if !std::path::Path::new(path).is_file() {
+                    return Err(format!("Không tìm thấy file icon: {path}"));
+                }
+                Some(to_wide_null(path))
+            }
+            None => None,
+        };
+        // Pre-validate and load the first icon pair BEFORE touching any HWND so corrupt `.ico`
+        // files fail atomically without leaving windows half-modified.
+        let mut prefetched_icon = match icon_wide {
+            Some(ref w) => Some(unsafe { load_icon_pair(w)? }),
+            None => None,
+        };
+        let app_id_wide = opts
+            .app_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(to_wide_null);
+        let title_wide = opts.title.as_deref().map(to_wide_null);
+
+        let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
+        let mut ctx = EnumCtx {
+            pid,
+            matches: Vec::new(),
+        };
+        loop {
+            ctx.matches.clear();
+            unsafe {
+                let _ = EnumWindows(enum_cb, (&mut ctx as *mut EnumCtx) as LPARAM);
+            }
+            if !ctx.matches.is_empty() || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        if ctx.matches.is_empty() {
+            if let Some(pair) = prefetched_icon.take() {
+                unsafe { destroy_icon_pair(pair); }
+            }
+            return Ok(0);
+        }
+
+        let _com = if app_id_wide.is_some() {
+            Some(unsafe { ComGuard::new() })
+        } else {
+            None
+        };
+
+        let mut updated = 0usize;
+        let mut guard = match saved_chrome().lock() {
+            Ok(g) => g,
+            Err(_) => {
+                if let Some(pair) = prefetched_icon.take() {
+                    unsafe { destroy_icon_pair(pair); }
+                }
+                return Err("Mutex SAVED_CHROME bị poison".to_string());
+            }
+        };
+
+        for hwnd in ctx.matches {
+            unsafe {
+                if IsWindow(hwnd) == 0 {
+                    continue;
+                }
+                let key = hwnd as isize;
+                let entry = guard.entry(key).or_insert(SavedWindowChrome {
+                    pid,
+                    orig_style: None,
+                    orig_title: None,
+                    orig_icon_small: None,
+                    orig_icon_big: None,
+                    owned_icon_small: 0,
+                    owned_icon_big: 0,
+                    app_id_saved: false,
+                    orig_app_id: None,
+                });
+
+                if opts.frameless && !is_cloaked_hwnd(hwnd) {
+                    let cur = get_style(hwnd);
+                    if entry.orig_style.is_none() {
+                        entry.orig_style = Some(cur);
+                    }
+                    let next = compute_frameless_style(cur);
+                    if next != cur {
+                        set_style(hwnd, next);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            std::ptr::null_mut(),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                        );
+                    }
+                }
+
+                if let Some(ref wtitle) = title_wide {
+                    if entry.orig_title.is_none() {
+                        entry.orig_title = Some(read_window_title(hwnd));
+                    }
+                    let _ = SetWindowTextW(hwnd, wtitle.as_ptr());
+                }
+
+                if let Some(ref wicon) = icon_wide {
+                    let pair = match prefetched_icon.take() {
+                        Some(p) => p,
+                        None => load_icon_pair(wicon)?,
+                    };
+                    let (h_sm, h_lg) = pair;
+                    if entry.orig_icon_small.is_none() && h_sm != 0 {
+                        entry.orig_icon_small =
+                            Some(send_msg_timeout(hwnd, WM_GETICON, ICON_SMALL, 0).unwrap_or(0) as isize);
+                    }
+                    if entry.orig_icon_big.is_none() && h_lg != 0 {
+                        entry.orig_icon_big =
+                            Some(send_msg_timeout(hwnd, WM_GETICON, ICON_BIG, 0).unwrap_or(0) as isize);
+                    }
+                    entry.destroy_owned_icons();
+                    if h_sm != 0 {
+                        let _ = send_msg_timeout(hwnd, WM_SETICON, ICON_SMALL, h_sm);
+                        entry.owned_icon_small = h_sm;
+                    }
+                    if h_lg != 0 {
+                        let _ = send_msg_timeout(hwnd, WM_SETICON, ICON_BIG, h_lg);
+                        entry.owned_icon_big = h_lg;
+                    }
+                }
+
+                if let Some(ref wapp) = app_id_wide {
+                    let captured =
+                        set_window_app_id(hwnd, Some(wapp.as_slice()), !entry.app_id_saved);
+                    if !entry.app_id_saved {
+                        if let Some(orig) = captured {
+                            entry.app_id_saved = true;
+                            entry.orig_app_id = orig;
+                        }
+                    }
+                }
+
+                updated += 1;
+            }
+        }
+
+        if let Some(pair) = prefetched_icon.take() {
+            unsafe { destroy_icon_pair(pair); }
+        }
+
+        Ok(updated)
+    }
+
+    pub fn restore_window_chrome(pid: u32) -> usize {
+        let entries: Vec<(isize, SavedWindowChrome)> = {
+            let Ok(mut guard) = saved_chrome().lock() else {
+                return 0;
+            };
+            let keys: Vec<isize> = guard
+                .iter()
+                .filter(|(_, v)| v.pid == pid)
+                .map(|(k, _)| *k)
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| guard.remove(&k).map(|v| (k, v)))
+                .collect()
+        };
+
+        let _com = if entries.iter().any(|(_, s)| s.app_id_saved) {
+            Some(unsafe { ComGuard::new() })
+        } else {
+            None
+        };
+
+        let mut restored = 0usize;
+        for (key, mut saved) in entries {
+            let hwnd = key as HWND;
+            unsafe {
+                if IsWindow(hwnd) != 0 {
+                    if let Some(style) = saved.orig_style {
+                        set_style(hwnd, style);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            std::ptr::null_mut(),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                        );
+                    }
+                    if let Some(ref title) = saved.orig_title {
+                        let _ = SetWindowTextW(hwnd, title.as_ptr());
+                    }
+                    if let Some(h_sm) = saved.orig_icon_small {
+                        let _ = send_msg_timeout(hwnd, WM_SETICON, ICON_SMALL, h_sm);
+                    }
+                    if let Some(h_lg) = saved.orig_icon_big {
+                        let _ = send_msg_timeout(hwnd, WM_SETICON, ICON_BIG, h_lg);
+                    }
+                    if saved.app_id_saved {
+                        let _ = set_window_app_id(
+                            hwnd,
+                            saved.orig_app_id.as_deref(),
+                            false,
+                        );
+                    }
+                    restored += 1;
+                }
+            }
+            saved.destroy_owned_icons();
+        }
+        restored
+    }
+
+    pub fn release_saved_chrome(pid: u32) {
+        let Ok(mut guard) = saved_chrome().lock() else {
+            return;
+        };
+        let keys: Vec<isize> = guard
+            .iter()
+            .filter(|(_, v)| v.pid == pid)
+            .map(|(k, _)| *k)
+            .collect();
+        for k in keys {
+            if let Some(mut saved) = guard.remove(&k) {
+                saved.destroy_owned_icons();
+            }
         }
     }
 }
@@ -1895,5 +2647,117 @@ mod tests {
         assert!(!lease1.release_and_check_is_last());
         // Dropping lease2 when no other holder remains must report IS last
         assert!(lease2.release_and_check_is_last());
+    }
+
+    #[test]
+    fn window_chrome_options_is_empty_and_frameless_style_math() {
+        let empty = WindowChromeOptions::default();
+        assert!(empty.is_empty());
+
+        let blank_fields = WindowChromeOptions {
+            frameless: false,
+            icon_path: Some("   ".to_string()),
+            app_id: Some("".to_string()),
+            title: None,
+        };
+        assert!(blank_fields.is_empty());
+
+        assert!(!WindowChromeOptions {
+            frameless: true,
+            ..Default::default()
+        }
+        .is_empty());
+        assert!(!WindowChromeOptions {
+            title: Some("".to_string()),
+            ..Default::default()
+        }
+        .is_empty());
+        assert!(!WindowChromeOptions {
+            app_id: Some("com.example.app".to_string()),
+            ..Default::default()
+        }
+        .is_empty());
+
+        // Typical Chrome WS_OVERLAPPEDWINDOW = WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+        let ws_sysmenu: isize = 0x0008_0000;
+        let ws_minimizebox: isize = 0x0002_0000;
+        let ws_maximizebox: isize = 0x0001_0000;
+        let overlapped = WIN_WS_CAPTION | WIN_WS_THICKFRAME | ws_sysmenu | ws_minimizebox | ws_maximizebox;
+        let stripped = compute_frameless_style(overlapped);
+        assert_eq!(stripped & WIN_WS_CAPTION, 0);
+        assert_eq!(stripped & WIN_WS_THICKFRAME, 0);
+        assert_eq!(stripped & ws_sysmenu, ws_sysmenu);
+        assert_eq!(stripped & ws_minimizebox, ws_minimizebox);
+        assert_eq!(stripped & ws_maximizebox, ws_maximizebox);
+        // Idempotent
+        assert_eq!(compute_frameless_style(stripped), stripped);
+    }
+
+    #[test]
+    fn apply_window_chrome_rejects_missing_icon_safely() {
+        let opts = WindowChromeOptions {
+            icon_path: Some("__definitely_missing_icon_best_driver__.ico".to_string()),
+            ..Default::default()
+        };
+        let err = apply_window_chrome(0, &opts, 0).expect_err("missing icon must return Err");
+        assert!(err.contains("icon"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn apply_window_chrome_rejects_corrupt_icon_before_mutating_windows() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bad_ico = tmp.path().join("corrupt.ico");
+        std::fs::write(&bad_ico, b"not a valid ico payload").expect("write");
+        let opts = WindowChromeOptions {
+            frameless: true,
+            icon_path: Some(bad_ico.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let err = apply_window_chrome(0, &opts, 0).expect_err("corrupt icon must fail upfront");
+        assert!(err.contains("LoadImageW"));
+    }
+
+    #[test]
+    fn restore_window_chrome_unknown_pid_is_noop() {
+        assert_eq!(restore_window_chrome(u32::MAX), 0);
+        release_saved_chrome(u32::MAX);
+    }
+
+    #[test]
+    fn build_android_ua_override_matches_chrome_version_and_grease() {
+        let ov = build_android_ua_override(
+            Some("Chrome/143.0.7499.169"),
+            "Pixel 8",
+            "14",
+            Some("en-US,en;q=0.9,vi;q=0.8"),
+        );
+        let ua = ov["userAgent"].as_str().expect("userAgent");
+        assert!(ua.contains("Linux; Android 10; K"));
+        assert!(ua.contains("Chrome/143.0.0.0 Mobile Safari/537.36"));
+        assert_eq!(ov["platform"].as_str(), Some("Linux armv81"));
+        assert_eq!(ov["acceptLanguage"].as_str(), Some("en-US,en,vi"));
+
+        let meta = &ov["userAgentMetadata"];
+        assert_eq!(meta["mobile"].as_bool(), Some(true));
+        assert_eq!(meta["platform"].as_str(), Some("Android"));
+        assert_eq!(meta["platformVersion"].as_str(), Some("14.0.0"));
+        assert_eq!(meta["model"].as_str(), Some("Pixel 8"));
+        assert_eq!(meta["fullVersion"].as_str(), Some("143.0.7499.169"));
+        assert_eq!(meta["architecture"].as_str(), Some(""));
+        assert_eq!(meta["bitness"].as_str(), Some(""));
+        assert_eq!(meta["brands"].as_array().map(|a| a.len()), Some(3));
+        assert_eq!(meta["fullVersionList"].as_array().map(|a| a.len()), Some(3));
+    }
+
+    #[test]
+    fn build_ios_ua_override_formats_iphone_safari_and_platform() {
+        let ov = build_ios_ua_override("18.3", Some("en-US,en;q=0.9"));
+        let ua = ov["userAgent"].as_str().expect("userAgent");
+        assert!(ua.contains("iPhone; CPU iPhone OS 18_3 like Mac OS X"));
+        assert!(ua.contains("Version/18.3 Mobile/15E148 Safari/604.1"));
+        assert_eq!(ov["platform"].as_str(), Some("iPhone"));
+        assert_eq!(ov["acceptLanguage"].as_str(), Some("en-US,en"));
+        assert!(ov.get("userAgentMetadata").is_none());
     }
 }

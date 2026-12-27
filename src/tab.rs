@@ -50,6 +50,7 @@ pub struct Tab {
     fetch_suspended_for_route: StdMutex<bool>,
     overlay_enabled: Arc<AtomicBool>,
     overlay_gen: Arc<std::sync::atomic::AtomicU64>,
+    ios_script_id: Arc<AsyncMutex<Option<String>>>,
 }
 
 impl Drop for Tab {
@@ -103,6 +104,7 @@ impl Tab {
             proxy_auth_creds: StdMutex::new(None),
             adblock_config: StdMutex::new(None),
             cosmetic_script_id: Arc::new(AsyncMutex::new(None)),
+            ios_script_id: Arc::new(AsyncMutex::new(None)),
             prepared_cosmetic_host: Arc::new(StdMutex::new(None)),
             last_cosmetic_meta: Arc::new(StdMutex::new((false, HashSet::new()))),
             needs_dom_domain_css: Arc::new(AtomicBool::new(false)),
@@ -1157,6 +1159,67 @@ impl Tab {
         Ok(())
     }
 
+    /// Dispatches a real mobile touch tap (`touchStart` → `touchEnd`) at `(x, y)`.
+    pub async fn tap(&self, x: f64, y: f64) -> DriverResult<()> {
+        self.cdp
+            .call(
+                "Input.dispatchTouchEvent",
+                json!({
+                    "type": "touchStart",
+                    "touchPoints": [{ "x": x, "y": y, "radiusX": 4.0, "radiusY": 4.0, "force": 1.0, "id": 1 }]
+                }),
+            )
+            .await?;
+        tokio::time::sleep(jitter(35, 30)).await;
+        self.cdp
+            .call(
+                "Input.dispatchTouchEvent",
+                json!({
+                    "type": "touchEnd",
+                    "touchPoints": []
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Dispatches a real mobile touch swipe (`touchStart` → S-curve `touchMove` → `touchEnd`).
+    pub async fn touch_swipe(&self, x1: f64, y1: f64, x2: f64, y2: f64) -> DriverResult<()> {
+        self.cdp
+            .call(
+                "Input.dispatchTouchEvent",
+                json!({
+                    "type": "touchStart",
+                    "touchPoints": [{ "x": x1, "y": y1, "radiusX": 5.0, "radiusY": 5.0, "force": 1.0, "id": 1 }]
+                }),
+            )
+            .await?;
+        tokio::time::sleep(jitter(30, 20)).await;
+        for (cx, cy) in swipe_trajectory(x1, y1, x2, y2) {
+            self.cdp
+                .call(
+                    "Input.dispatchTouchEvent",
+                    json!({
+                        "type": "touchMove",
+                        "touchPoints": [{ "x": cx, "y": cy, "radiusX": 5.0, "radiusY": 5.0, "force": 1.0, "id": 1 }]
+                    }),
+                )
+                .await?;
+            tokio::time::sleep(jitter(8, 8)).await;
+        }
+        tokio::time::sleep(jitter(25, 20)).await;
+        self.cdp
+            .call(
+                "Input.dispatchTouchEvent",
+                json!({
+                    "type": "touchEnd",
+                    "touchPoints": []
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
     // ───────────────────────────── Keyboard ─────────────────────────────
 
     pub async fn focus(&self, selector: &str, timeout_ms: u64) -> DriverResult<()> {
@@ -2107,6 +2170,7 @@ impl Tab {
             proxy_auth_creds: StdMutex::new(None),
             adblock_config: StdMutex::new(None),
             cosmetic_script_id: Arc::new(AsyncMutex::new(None)),
+            ios_script_id: Arc::new(AsyncMutex::new(None)),
             prepared_cosmetic_host: Arc::new(StdMutex::new(None)),
             last_cosmetic_meta: Arc::new(StdMutex::new((false, HashSet::new()))),
             needs_dom_domain_css: Arc::new(AtomicBool::new(false)),
@@ -2465,6 +2529,17 @@ impl Tab {
         accept_language: Option<&str>,
         platform: Option<&str>,
     ) -> DriverResult<()> {
+        self.set_user_agent_with_metadata(ua, accept_language, platform, None)
+            .await
+    }
+
+    pub async fn set_user_agent_with_metadata(
+        &self,
+        ua: &str,
+        accept_language: Option<&str>,
+        platform: Option<&str>,
+        user_agent_metadata: Option<&Value>,
+    ) -> DriverResult<()> {
         let mut p = Map::new();
         p.insert("userAgent".into(), json!(ua));
         if let Some(l) = accept_language {
@@ -2479,8 +2554,228 @@ impl Tab {
                 p.insert("acceptLanguage".into(), json!(clean_lang.join(",")));
             }
         }
-        if let Some(pl) = platform { p.insert("platform".into(), json!(pl)); }
-        self.cdp.call("Network.setUserAgentOverride", Value::Object(p)).await.map(|_| ())
+        if let Some(pl) = platform {
+            p.insert("platform".into(), json!(pl));
+        }
+        if let Some(meta) = user_agent_metadata {
+            if !meta.is_null() {
+                p.insert("userAgentMetadata".into(), meta.clone());
+            }
+        }
+        let method = if user_agent_metadata.is_some() {
+            "Emulation.setUserAgentOverride"
+        } else {
+            "Network.setUserAgentOverride"
+        };
+        self.cdp.call(method, Value::Object(p)).await.map(|_| ())
+    }
+
+    /// Enables or disables CDP touch emulation (`navigator.maxTouchPoints` and optional mouse-to-touch).
+    pub async fn set_touch_emulation(
+        &self,
+        enabled: bool,
+        max_touch_points: u32,
+        emit_touch_for_mouse: bool,
+        configuration: &str,
+    ) -> DriverResult<()> {
+        let cfg = match configuration.trim().to_ascii_lowercase().as_str() {
+            "" | "mobile" => "mobile",
+            "desktop" => "desktop",
+            other => {
+                return Err(DriverError::InvalidInput(format!(
+                    "configuration không hợp lệ '{other}' (hỗ trợ 'mobile' hoặc 'desktop')"
+                )));
+            }
+        };
+        if enabled {
+            self.cdp
+                .call(
+                    "Emulation.setTouchEmulationEnabled",
+                    json!({
+                        "enabled": true,
+                        "maxTouchPoints": max_touch_points.max(1)
+                    }),
+                )
+                .await?;
+            let _ = self
+                .cdp
+                .call(
+                    "Emulation.setEmitTouchEventsForMouse",
+                    json!({
+                        "enabled": emit_touch_for_mouse,
+                        "configuration": cfg
+                    }),
+                )
+                .await;
+        } else {
+            let _ = self
+                .cdp
+                .call(
+                    "Emulation.setEmitTouchEventsForMouse",
+                    json!({ "enabled": false, "configuration": "desktop" }),
+                )
+                .await;
+            self.cdp
+                .call(
+                    "Emulation.setTouchEmulationEnabled",
+                    json!({ "enabled": false }),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Emulates a complete Android Chrome mobile device on this tab: portrait/landscape screen &
+    /// viewport metrics, DPR, touch emulation (`maxTouchPoints`), and version-matched Android UA +
+    /// Client Hints (`Sec-CH-UA-Mobile: ?1`, `Sec-CH-UA-Platform: "Android"`, `model`, GREASE).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn emulate_android(
+        &self,
+        width: i64,
+        height: i64,
+        scale: f64,
+        model: &str,
+        android_version: &str,
+        max_touch_points: u32,
+        accept_language: Option<&str>,
+        emit_touch_for_mouse: bool,
+    ) -> DriverResult<()> {
+        if width <= 0 || height <= 0 || scale <= 0.0 {
+            return Err(DriverError::InvalidInput(
+                "width, height và scale phải > 0".to_string(),
+            ));
+        }
+        let orientation = if width <= height {
+            json!({ "type": "portraitPrimary", "angle": 0 })
+        } else {
+            json!({ "type": "landscapePrimary", "angle": 90 })
+        };
+        self.cdp
+            .call(
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": width,
+                    "height": height,
+                    "deviceScaleFactor": scale,
+                    "mobile": true,
+                    "screenWidth": width,
+                    "screenHeight": height,
+                    "screenOrientation": orientation
+                }),
+            )
+            .await?;
+
+        self.set_touch_emulation(true, max_touch_points, emit_touch_for_mouse, "mobile")
+            .await?;
+
+        let product = self
+            .cdp
+            .call_browser("Browser.getVersion", json!({}))
+            .await
+            .ok()
+            .and_then(|v| v.get("product").and_then(|p| p.as_str()).map(str::to_string));
+
+        let ua_params = crate::browser::build_android_ua_override(
+            product.as_deref(),
+            model,
+            android_version,
+            accept_language,
+        );
+        self.cdp
+            .connection()
+            .set_worker_ua_override(Some(ua_params.clone()));
+        self.cdp
+            .call("Emulation.setUserAgentOverride", ua_params)
+            .await?;
+        Ok(())
+    }
+
+    /// Emulates an iPhone iOS Safari mobile device on this tab: portrait/landscape screen &
+    /// viewport metrics, DPR, touch emulation (`maxTouchPoints`), and iOS Safari UA +
+    /// `navigator.platform = "iPhone"` (propagated to Web Workers too).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn emulate_ios(
+        &self,
+        width: i64,
+        height: i64,
+        scale: f64,
+        ios_version: &str,
+        max_touch_points: u32,
+        accept_language: Option<&str>,
+        emit_touch_for_mouse: bool,
+    ) -> DriverResult<()> {
+        if width <= 0 || height <= 0 || scale <= 0.0 {
+            return Err(DriverError::InvalidInput(
+                "width, height và scale phải > 0".to_string(),
+            ));
+        }
+        let orientation = if width <= height {
+            json!({ "type": "portraitPrimary", "angle": 0 })
+        } else {
+            json!({ "type": "landscapePrimary", "angle": 90 })
+        };
+        self.cdp
+            .call(
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": width,
+                    "height": height,
+                    "deviceScaleFactor": scale,
+                    "mobile": true,
+                    "screenWidth": width,
+                    "screenHeight": height,
+                    "screenOrientation": orientation
+                }),
+            )
+            .await?;
+
+        self.set_touch_emulation(true, max_touch_points, emit_touch_for_mouse, "mobile")
+            .await?;
+
+        let ua_params = crate::browser::build_ios_ua_override(ios_version, accept_language);
+        self.cdp
+            .connection()
+            .set_worker_ua_override(Some(ua_params.clone()));
+        self.cdp
+            .call("Emulation.setUserAgentOverride", ua_params)
+            .await?;
+
+        // iOS Safari (WebKit) does not expose Blink's `navigator.deviceMemory` or `window.chrome`.
+        // Deleting those configurable properties avoids `CHR_MEMORY` and `hasInconsistentChromeObject`
+        // mismatches without injecting any getter wrapper (`Function.prototype.toString` stays clean).
+        const IOS_SAFARI_PARITY_JS: &str =
+            "try { delete Navigator.prototype.deviceMemory; } catch (_) {} try { delete window.chrome; } catch (_) {}";
+        {
+            let mut slot = self.ios_script_id.lock().await;
+            if let Some(prev) = slot.take() {
+                let _ = self.remove_init_script(&prev).await;
+            }
+            if let Ok(id) = self.add_init_script(IOS_SAFARI_PARITY_JS, false, None).await {
+                if !id.is_empty() {
+                    *slot = Some(id);
+                }
+            }
+        }
+        let _ = self.evaluate(IOS_SAFARI_PARITY_JS).await;
+        Ok(())
+    }
+
+    /// Reversibly clears mobile (Android / iOS) emulation (touch, device metrics, and UA/Client Hints).
+    pub async fn clear_android_emulation(&self) -> DriverResult<()> {
+        self.cdp.connection().set_worker_ua_override(None);
+        {
+            let mut slot = self.ios_script_id.lock().await;
+            if let Some(id) = slot.take() {
+                let _ = self.remove_init_script(&id).await;
+            }
+        }
+        let _ = self.set_touch_emulation(false, 1, false, "desktop").await;
+        let _ = self.clear_viewport().await;
+        let _ = self
+            .cdp
+            .call("Emulation.setUserAgentOverride", json!({ "userAgent": "" }))
+            .await;
+        Ok(())
     }
 
     pub async fn set_timezone(&self, timezone_id: &str) -> DriverResult<()> {
@@ -3576,6 +3871,21 @@ impl Tab {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string())
+    }
+
+    /// Removes a script previously registered via [`Tab::add_init_script`].
+    pub async fn remove_init_script(&self, identifier: &str) -> DriverResult<()> {
+        let id = identifier.trim();
+        if id.is_empty() {
+            return Ok(());
+        }
+        self.cdp
+            .call(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                json!({ "identifier": id }),
+            )
+            .await?;
+        Ok(())
     }
 
     /// Parses CSS color (`#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb(...)`, `rgba(...)`) into `(r, g, b, a)`.

@@ -31,6 +31,7 @@ pub struct CdpConnection {
     event_tx: broadcast::Sender<CdpEvent>,
     closed: Arc<AtomicBool>,
     close_tx: watch::Sender<bool>,
+    worker_ua_override: std::sync::Mutex<Option<Value>>,
 }
 
 async fn mark_closed(
@@ -175,7 +176,19 @@ impl CdpConnection {
             event_tx,
             closed,
             close_tx,
+            worker_ua_override: std::sync::Mutex::new(None),
         }))
+    }
+
+    /// Sets or clears a dynamic UA override propagated to newly attached worker targets.
+    pub fn set_worker_ua_override(&self, params: Option<Value>) {
+        if let Ok(mut g) = self.worker_ua_override.lock() {
+            *g = params;
+        }
+    }
+
+    pub fn worker_ua_override(&self) -> Option<Value> {
+        self.worker_ua_override.lock().ok().and_then(|g| g.clone())
     }
 
     /// Returns `true` while the underlying browser CDP WebSocket is open.

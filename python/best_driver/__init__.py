@@ -1,5 +1,16 @@
 from .best_driver import AdblockEngine, Browser, BrowserContext, Element, EventStream, Tab, connect, start # type: ignore
 from .cleanup import CleanupReport, cleanup
+from .desktop import (
+    ANDROID_DEVICES,
+    IOS_DEVICES,
+    MOBILE_DEVICES,
+    DesktopHandle,
+    DesktopOptions,
+    MobileDevice,
+    apply_desktop_mode,
+    start_app,
+    start_mobile_app,
+)
 from .events import (
     ConsoleMessage,
     ConsoleStream,
@@ -24,6 +35,7 @@ from .tls import sync_from_tls, tls_session
 from .tracing import TraceRecorder
 
 __all__ = [
+    "ANDROID_DEVICES",
     "AdblockEngine",
     "Browser",
     "BrowserContext",
@@ -33,11 +45,16 @@ __all__ = [
     "ConsoleStream",
     "CrashEvent",
     "CrashStream",
+    "DesktopHandle",
+    "DesktopOptions",
     "Element",
     "EventStream",
     "FrameLocator",
     "HarRecorder",
+    "IOS_DEVICES",
     "Locator",
+    "MOBILE_DEVICES",
+    "MobileDevice",
     "PageError",
     "PageErrorStream",
     "PoolMode",
@@ -52,10 +69,13 @@ __all__ = [
     "StreamedResponse",
     "Tab",
     "TraceRecorder",
+    "apply_desktop_mode",
     "cleanup",
     "connect",
     "run_parallel",
     "start",
+    "start_app",
+    "start_mobile_app",
     "sync_from_tls",
     "tls_session",
 ]

@@ -2,6 +2,21 @@
 
 All notable changes to `best-driver` are documented in this file.
 
+## [0.5.7] - 2026-12-27
+
+### Added
+- **Desktop & Mobile App Mode (`python/best_driver/desktop.py`, `start_app`, `start_mobile_app`, `apply_desktop_mode`)**:
+  - Added `DesktopOptions`, `DesktopHandle`, `MobileDevice`, `ANDROID_DEVICES` (`pixel_8`, `pixel_9_pro`, `galaxy_s24`, `galaxy_s24_ultra`, `android_compact`), `IOS_DEVICES` (`iphone_16`, `iphone_16_pro_max`, `iphone_15_pro`, `iphone_14`, `iphone_se`), and `MOBILE_DEVICES`.
+  - `start_app(url, ...)` launches standalone chromeless `--app=` windows (no tab bar or address bar) with isolated-world context-menu & browser-shortcut guards (`__bd_app`, preserving copy/paste inside editable inputs and selections, zero Main World pollution), dialog-to-toast forwarding (`dialogs="toast"`), sticky Win32 title re-application on `Page.loadEventFired`, `notify()` toast/callback helper, reversible `handle.restore()`, and live `handle.switch_mode("browser" | "app", open_browser_window=..., close_previous=...)`.
+  - `start_mobile_app(url, device=...)` boots a blank `data:` `--app=` window before arming mobile emulation so the initial HTTP request never leaks desktop UA/Client Hints, then navigates with portrait window sizing, DPR, touch events, and Android/iOS parity.
+- **Native Rust Win32 Window Chrome (`src/browser.rs`, `src/lib.rs`)**:
+  - Added `Browser.apply_window_chrome(*, frameless=False, icon=None, app_id=None, title=None, wait_ms=0)` and `Browser.restore_window_chrome()` using raw Win32/COM FFI (`user32`, `shell32`, `ole32`) with atomic `.ico` pre-validation, `PKEY_AppUserModel_ID` taskbar identity, saved original style/title/icons for full restore, and automatic `HICON` cleanup on `stop()`/`Drop` (safe no-op on macOS/Linux).
+- **Android & iOS Mobile Emulation, Touch Input & Worker Parity (`src/browser.rs`, `src/cdp.rs`, `src/tab.rs`, `src/lib.rs`)**:
+  - Added `Tab.emulate_android(...)`, `Tab.emulate_ios(...)`, `Tab.clear_mobile_emulation()` / `Tab.clear_android_emulation()`, `Tab.set_touch_emulation(...)`, `Tab.tap(x, y)`, `Tab.touch_swipe(x1, y1, x2, y2)`, `Tab.remove_init_script(identifier)`, and optional `user_agent_metadata` parameter on `Tab.set_user_agent(...)`.
+  - Propagated dynamic mobile `User-Agent`, `userAgentMetadata`, and `WorkerNavigator.platform` (plus iOS `deviceMemory` / `window.chrome` parity) into dedicated, shared, and service workers before `Runtime.runIfWaitingForDebugger` (zero `Runtime.enable`).
+- **Demo, Docs & Test Coverage (`examples/desktop_app_demo.py`, `tests/test_desktop.py`, `README.md`, `docs/GUIDE.md`, `docs/assets/banner.jpg`)**:
+  - Added interactive demo `examples/desktop_app_demo.py` (`--site`, `--mobile`, `--frameless`), 32 Rust unit tests, 11 Python unit/E2E tests (including offline 4-mode `web`/`app`/`android`/`ios` anti-detection matrix), updated `README.md`, `docs/GUIDE.md`, PEP 561 stubs, and `v0.5.7` banner.
+
 ## [0.5.6] - 2026-12-23
 
 ### Added

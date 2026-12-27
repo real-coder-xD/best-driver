@@ -734,6 +734,14 @@ class Tab:
         """Perform an S-curve swipe gesture from `(x1, y1)` to `(x2, y2)` (for slider captchas)."""
         ...
 
+    async def tap(self, x: float, y: float) -> None:
+        """Dispatch a real mobile touch tap (`touchStart` -> `touchEnd`) at viewport coordinates `(x, y)`."""
+        ...
+
+    async def touch_swipe(self, x1: float, y1: float, x2: float, y2: float) -> None:
+        """Dispatch a real mobile touch swipe (`touchStart` -> S-curve `touchMove` -> `touchEnd`)."""
+        ...
+
     async def human_type(
         self,
         selector: str,
@@ -857,8 +865,57 @@ class Tab:
         user_agent: str,
         accept_language: Optional[str] = None,
         platform: Optional[str] = None,
+        user_agent_metadata: Optional[dict[str, Any]] = None,
     ) -> None:
-        """Override `User-Agent`, `Accept-Language`, and `navigator.platform`."""
+        """Override `User-Agent`, `Accept-Language`, `navigator.platform`, and optional Client Hints `userAgentMetadata`."""
+        ...
+
+    async def set_touch_emulation(
+        self,
+        enabled: bool = True,
+        *,
+        max_touch_points: int = 5,
+        emit_touch_for_mouse: bool = True,
+        configuration: Literal["mobile", "desktop"] = "mobile",
+    ) -> None:
+        """Enable or disable CDP touch emulation (`navigator.maxTouchPoints` and mouse-to-touch)."""
+        ...
+
+    async def emulate_android(
+        self,
+        *,
+        width: int = 412,
+        height: int = 915,
+        scale: float = 2.625,
+        model: str = "Pixel 8",
+        android_version: str = "14",
+        max_touch_points: int = 5,
+        accept_language: Optional[str] = None,
+        emit_touch_for_mouse: bool = True,
+    ) -> None:
+        """Emulate a version-matched Android Chrome device (screen/viewport, DPR, touch, UA + Client Hints)."""
+        ...
+
+    async def clear_android_emulation(self) -> None:
+        """Reversibly clear mobile emulation (touch, device metrics, and UA/Client Hints)."""
+        ...
+
+    async def emulate_ios(
+        self,
+        *,
+        width: int = 393,
+        height: int = 852,
+        scale: float = 3.0,
+        ios_version: str = "18.3",
+        max_touch_points: int = 5,
+        accept_language: Optional[str] = None,
+        emit_touch_for_mouse: bool = True,
+    ) -> None:
+        """Emulate an iPhone iOS Safari mobile device (screen/viewport, DPR, touch, iOS UA & platform)."""
+        ...
+
+    async def clear_mobile_emulation(self) -> None:
+        """Reversibly clear Android or iOS mobile emulation (touch, device metrics, and UA/Client Hints)."""
         ...
 
     async def set_timezone(self, timezone_id: str) -> None:
@@ -1088,6 +1145,10 @@ class Tab:
         When `isolated=True` (or `world_name` is set), executes inside a dedicated V8 isolated world
         (`worldName`, defaulting to `"__bd_iso"`) on every navigation — invisible to Main World globals/prototypes.
         """
+        ...
+
+    async def remove_init_script(self, identifier: str) -> None:
+        """Remove a script previously registered via `add_init_script()`."""
         ...
 
     async def highlight(
@@ -2012,6 +2073,26 @@ class Browser:
         """Whether native Rust adblocking is enabled at the browser level."""
         ...
 
+    async def apply_window_chrome(
+        self,
+        *,
+        frameless: bool = False,
+        icon: Optional[PathLike] = None,
+        app_id: Optional[str] = None,
+        title: Optional[str] = None,
+        wait_ms: int = 0,
+    ) -> int:
+        """Customize native OS window chrome (`frameless`, `.ico` icon, `AppUserModelID`, title).
+
+        On Windows uses raw Win32/COM FFI with original state saved for `restore_window_chrome()`.
+        Safe no-op returning `0` on non-Windows platforms.
+        """
+        ...
+
+    async def restore_window_chrome(self) -> int:
+        """Restore native OS window chrome saved by `apply_window_chrome()`. Returns restored HWND count."""
+        ...
+
     def adblock_stats(self) -> AdblockStats:
         """Return aggregated adblock counters across the shared browser engine."""
         ...
@@ -2389,7 +2470,169 @@ async def sync_from_tls(
     ...
 
 
+class MobileDevice:
+    """Mobile (Android Chrome or iOS Safari) device emulation profile."""
+
+    name: str
+    width: int
+    height: int
+    scale: float
+    model: str
+    android_version: str
+    max_touch_points: int
+    accept_language: Optional[str]
+    emit_touch_for_mouse: bool
+    os: Literal["android", "ios"]
+    ios_version: str
+
+    def __init__(
+        self,
+        name: str,
+        width: int,
+        height: int,
+        scale: float,
+        model: str,
+        android_version: str = "14",
+        max_touch_points: int = 5,
+        accept_language: Optional[str] = None,
+        emit_touch_for_mouse: bool = True,
+        os: Literal["android", "ios"] = "android",
+        ios_version: str = "18.3",
+    ) -> None: ...
+
+
+ANDROID_DEVICES: dict[str, MobileDevice]
+IOS_DEVICES: dict[str, MobileDevice]
+MOBILE_DEVICES: dict[str, MobileDevice]
+
+
+class DesktopOptions:
+    """Configuration for desktop/mobile app UX and native OS window chrome."""
+
+    title: Optional[str]
+    icon: Optional[PathLike]
+    app_id: Optional[str]
+    size: tuple[int, int]
+    position: Optional[tuple[int, int]]
+    frameless: bool
+    context_menu: Literal["native", "block"]
+    allow_edit_menu: bool
+    block_shortcuts: bool
+    dialogs: Literal["native", "dismiss", "accept", "toast"]
+    notifications: Literal["keep", "grant"]
+    world_name: str
+    on_notification: Optional[Callable[[str, str], Any]]
+    mobile: Union[bool, str, MobileDevice, None]
+
+    def __init__(
+        self,
+        title: Optional[str] = None,
+        icon: Optional[PathLike] = None,
+        app_id: Optional[str] = None,
+        size: tuple[int, int] = (1100, 720),
+        position: Optional[tuple[int, int]] = None,
+        frameless: bool = False,
+        context_menu: Literal["native", "block"] = "block",
+        allow_edit_menu: bool = True,
+        block_shortcuts: bool = True,
+        dialogs: Literal["native", "dismiss", "accept", "toast"] = "toast",
+        notifications: Literal["keep", "grant"] = "keep",
+        world_name: str = "__bd_app",
+        on_notification: Optional[Callable[[str, str], Any]] = None,
+        mobile: Union[bool, str, MobileDevice, None] = None,
+    ) -> None: ...
+    def resolved_mobile(self) -> Optional[MobileDevice]: ...
+    def has_window_chrome(self) -> bool: ...
+    def has_dom_guards(self) -> bool: ...
+
+
+class DesktopHandle:
+    """Lifecycle handle for an active desktop-mode `Tab` (and optional owning `Browser`)."""
+
+    tab: Tab
+    browser: Optional[Browser]
+    opts: DesktopOptions
+    mode: Literal["app", "browser"]
+    script_ids: list[str]
+    active: bool
+
+    async def notify(
+        self,
+        title: str,
+        message: str = "",
+        *,
+        level: ToastLevel = "info",
+        duration_ms: int = 3500,
+    ) -> None: ...
+    async def restore(self) -> None: ...
+    async def switch_mode(
+        self,
+        mode: Literal["app", "browser"],
+        *,
+        url: Optional[str] = None,
+        open_browser_window: bool = False,
+        close_previous: bool = False,
+        keep_open: bool = False,
+        **start_kwargs: Any,
+    ) -> DesktopHandle: ...
+    async def close(self) -> None: ...
+    async def __aenter__(self) -> DesktopHandle: ...
+    async def __aexit__(self, *args: Any) -> Literal[False]: ...
+
+
+async def apply_desktop_mode(
+    tab: Tab,
+    opts: Optional[DesktopOptions] = None,
+    *,
+    browser: Optional[Browser] = None,
+    mode: Literal["app", "browser"] = "browser",
+    **overrides: Any,
+) -> DesktopHandle:
+    """Attach desktop-app behavior (isolated-world guards, dialogs, Win32 chrome) to an open `Tab`."""
+    ...
+
+
+async def start_app(
+    url: str,
+    *,
+    opts: Optional[DesktopOptions] = None,
+    user_data_dir: Optional[PathLike] = None,
+    browser_path: Optional[PathLike] = None,
+    extra_args: Optional[Sequence[str]] = None,
+    proxy: Optional[str] = None,
+    keep_open: bool = False,
+    stealth: StealthMode = "standard",
+    adblock: Optional[AdblockOption] = None,
+    hide_window: bool = False,
+    reuse_existing: bool = False,
+    **overrides: Any,
+) -> DesktopHandle:
+    """Launch Chromium in standalone desktop-app mode (`--app=<url>`) and apply `DesktopOptions`."""
+    ...
+
+
+async def start_mobile_app(
+    url: str,
+    *,
+    device: Union[str, MobileDevice] = "pixel_8",
+    opts: Optional[DesktopOptions] = None,
+    user_data_dir: Optional[PathLike] = None,
+    browser_path: Optional[PathLike] = None,
+    extra_args: Optional[Sequence[str]] = None,
+    proxy: Optional[str] = None,
+    keep_open: bool = False,
+    stealth: StealthMode = "standard",
+    adblock: Optional[AdblockOption] = None,
+    hide_window: bool = False,
+    reuse_existing: bool = False,
+    **overrides: Any,
+) -> DesktopHandle:
+    """Launch Chromium in portrait Android mobile app mode (`--app=` + Android UA/Client Hints + touch)."""
+    ...
+
+
 __all__ = [
+    "ANDROID_DEVICES",
     "AdblockCheckResult",
     "AdblockConfigDict",
     "AdblockCosmeticPlan",
@@ -2407,6 +2650,8 @@ __all__ = [
     "Cookie",
     "CrashEvent",
     "CrashStream",
+    "DesktopHandle",
+    "DesktopOptions",
     "DownloadInfo",
     "Element",
     "ElementDict",
@@ -2416,10 +2661,13 @@ __all__ = [
     "FrameInfo",
     "FrameLocator",
     "HarRecorder",
+    "IOS_DEVICES",
     "ImageFormat",
     "LoadedStorageState",
     "Locator",
     "LocatorState",
+    "MOBILE_DEVICES",
+    "MobileDevice",
     "MouseButton",
     "NetworkResponse",
     "PageError",
@@ -2447,10 +2695,13 @@ __all__ = [
     "WaitUntil",
     "WindowBounds",
     "WindowState",
+    "apply_desktop_mode",
     "cleanup",
     "connect",
     "run_parallel",
     "start",
+    "start_app",
+    "start_mobile_app",
     "sync_from_tls",
     "tls_session",
 ]
