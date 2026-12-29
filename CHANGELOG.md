@@ -2,6 +2,24 @@
 
 All notable changes to `best-driver` are documented in this file.
 
+## [0.5.9] - 2026-12-29
+
+### Added
+- **Consistent New-Window Mode Inheritance (`python/best_driver/desktop.py`, `DesktopOptions.new_window_mode`, `DesktopHandle.new_window()`, `DesktopHandle.child_handles`)**:
+  - Added `new_window_mode: Literal["inherit", "block", "native"] = "inherit"` on `DesktopOptions` so `Ctrl+N`, `Ctrl+Shift+N`, and `target="_blank"` / `window.open()` popups automatically match Window 1's exact mode:
+    - **`app → app`**: detects stray `TYPE_NORMAL` browser windows (`chrome://newtab/`, `edge://newtab/`, `brave://newtab/`, or `outerHeight - innerHeight > 60`) via CDP `Target.getTargetInfo` / `Page.getNavigationHistory`, closes them, and spawns a genuine chromeless `TYPE_APP_POPUP` window (`delta = 39px`) from `about:blank` before navigating so Android/iOS mobile emulation never leaks Desktop UA, clears `window.opener = null`, and inherits isolated guards, dialog toasts, Win32 chrome, and Web Worker `platform` parity.
+    - **`browser → browser`**: keeps regular tabbed browser windows intact while inheriting active `DesktopOptions` when `mode="browser"`.
+    - **`"block"`**: automatically closes newly opened windows/popups for single-window / kiosk apps.
+  - Added `await handle.new_window(url=None)` and live `handle.child_handles` (with automatic dead-child pruning when windows close).
+- **Full Documentation Handbook & GitHub Pages CI (`docs/`, `mkdocs.yml`, `.github/workflows/docs.yml`)**:
+  - Added complete 24-chapter MkDocs Material documentation site (including exhaustive per-class API Reference covering 100% of `__all__`, Mermaid architecture diagrams, migration guides, and auto-deployed GitHub Pages at `https://real-coder-xD.github.io/best-driver/`).
+  - Live verified `Pixelscan` (`fingerprint-check` consistent + `bot-check` all Clear) and `CreepJS` (`0% headless`, `0% stealth`, `0` Lies/Trash) across both headful and headless (`stealth="standard"`).
+
+### Fixed
+- **`switch_mode("app")` `headless` kwarg leak (`python/best_driver/desktop.py`)**: stripped `"headless"` from `start_kwargs` before forwarding to `start_app()` so `app → browser → app` round-trips work cleanly without raising `TypeError` in `dataclasses.replace()`.
+- **Dead-root & child window resilience (`python/best_driver/desktop.py`)**: added `_pick_live_tab()` fallback so closing Window 1 while Window 2 is alive still allows `app.new_window()` to spawn chromeless app windows (`delta <= 55`) and allows `app.switch_mode("browser")` / `storage_state()` to succeed cleanly; added Win32 chrome settle for newly materialized child HWNDs and portrait bounds sync on adopted mobile app popups.
+- **Static typing & tests (`python/best_driver/desktop.py`, `python/best_driver/__init__.pyi`, `tests/test_desktop.py`, `examples/desktop_app_demo.py`)**: resolved all `pyrefly` and `mypy` checks (`0` errors), added 6 unit/E2E tests covering `app → app`, `browser → browser`, `app → browser → app`, Android/iOS mobile child inheritance, pruning, and `window.opener === null`, and updated `examples/desktop_app_demo.py` (`n` / `b` / `p` / `--new-window-mode`) and `docs/assets/banner.jpg` to `v0.5.9`.
+
 ## [0.5.8] - 2026-12-27
 
 ### Improved

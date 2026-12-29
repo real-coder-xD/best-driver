@@ -26,6 +26,7 @@ class DesktopOptions:
         world_name: str = "__bd_app",
         on_notification: Optional[Callable[[str, str], Any]] = None,
         mobile: Union[bool, str, MobileDevice, None] = None,
+        new_window_mode: NewWindowMode = "inherit",
     ) -> None: ...
 ```
 
@@ -47,6 +48,7 @@ class DesktopOptions:
 | `world_name` | `str` | `"__bd_app"` | Dedicated V8 isolated world name for reversible UX guards. |
 | `on_notification` | `Optional[Callable[[str, str], Any]]` | `None` | Optional callback `(title, message)` invoked when `handle.notify()` runs. |
 | `mobile` | `bool \| str \| MobileDevice \| None` | `None` | Enables Android/iOS mobile emulation (`True` → `"pixel_8"`, or any preset name / `MobileDevice`). |
+| `new_window_mode` | `NewWindowMode` | `"inherit"` | Controls `Ctrl+N` & popups: `"inherit"` (`app → app` chromeless window or `browser → browser` inheriting guards/mobile), `"block"` (closes new windows for single-window mode), or `"native"` (untouched Chromium behavior). |
 | `resolved_mobile()` | `() -> Optional[MobileDevice]` | — | Resolves `mobile` into a concrete `MobileDevice` instance or `None`. |
 | `has_window_chrome()` | `() -> bool` | — | Returns `True` if any Win32 chrome override (`frameless`, `icon`, `app_id`, `title`) is configured. |
 | `has_dom_guards()` | `() -> bool` | — | Returns `True` if any isolated-world DOM guard is enabled. |
@@ -65,12 +67,14 @@ Lifecycle handle returned by `start_app()`, `start_mobile_app()`, and `apply_des
 - `mode: Literal["app", "browser"]` — current window mode.
 - `script_ids: list[str]` — registered isolated init script IDs removed cleanly by `restore()`.
 - `active: bool` — `True` while desktop mode guards/chrome are active.
+- `child_handles: list[DesktopHandle]` — child window handles created via `new_window()` or `new_window_mode="inherit"`.
 
 ### Methods
 
 | Method | Signature | Detailed Behavior |
 | :--- | :--- | :--- |
 | `notify()` | `async (title: str, message: str = "", *, level: ToastLevel = "info", duration_ms: int = 3500) -> None` | Displays an in-app Closed Shadow toast notification and triggers `opts.on_notification` if configured. |
+| `new_window()` | `async (url: Optional[str] = None) -> DesktopHandle` | Opens a second window matching this handle's current mode (`app → app` chromeless window or `browser → browser` regular window) sharing the live session and options. |
 | `restore()` | `async () -> None` | Completely reverses desktop/mobile mode: calls `tab.remove_init_script()` on every script ID, detaches live isolated-world listeners, restores Win32 chrome via `browser.restore_window_chrome()`, and clears mobile emulation. |
 | `switch_mode()` | `async (mode: Literal["app", "browser"], *, url=None, open_browser_window=False, close_previous=False, keep_open=False, **start_kwargs) -> DesktopHandle` | Transitions live between `"app"` and `"browser"` modes while preserving cookies and login state. |
 | `close()` | `async () -> None` | Restores chrome/guards and closes the owning browser (unless `keep_open=True`). |
@@ -122,6 +126,7 @@ class MobileDevice:
 | `HudPosition` | `Literal["top-right", "top-left", "bottom-right", "bottom-left"]` |
 | `ToastLevel` | `Literal["info", "success", "warn", "error"]` |
 | `ToastTheme` | `Literal["dark", "light", "glass", "minimal", "neon"]` |
+| `NewWindowMode` | `Literal["inherit", "block", "native"]` |
 | `AdblockOption` | `Union[bool, AdblockEngine, AdblockConfigDict, PathLike, Sequence[str]]` |
 | `RouteHandler` | `Callable[[Route], Union[None, Awaitable[None]]]` |
 | `AriaRole` | `"button"`, `"link"`, `"textbox"`, `"checkbox"`, `"radio"`, `"combobox"`, `"listbox"`, `"option"`, `"heading"`, `"listitem"`, `"list"`, `"navigation"`, `"main"`, `"form"`, `"dialog"`, `"table"`, `"row"`, `"cell"`, `"columnheader"`, `"img"`, `"tab"`, `"menuitem"`, `"searchbox"`, `"spinbutton"`, `"slider"`, `"progressbar"` |

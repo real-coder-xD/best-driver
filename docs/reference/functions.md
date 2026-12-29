@@ -217,12 +217,12 @@ async def start_app(
 
 - `url`: Target application URL to open inside the `--app=` window.
 - `opts`: Optional pre-built [`DesktopOptions`](desktop-types.md#desktopoptions) object.
-- `**overrides`: Any field from `DesktopOptions` (`title`, `icon`, `app_id`, `size`, `position`, `frameless`, `context_menu`, `allow_edit_menu`, `block_shortcuts`, `dialogs`, `notifications`, `world_name`, `on_notification`, `mobile`) can be passed directly as keyword arguments.
+- `**overrides`: Any field from `DesktopOptions` (`title`, `icon`, `app_id`, `size`, `position`, `frameless`, `context_menu`, `allow_edit_menu`, `block_shortcuts`, `dialogs`, `notifications`, `world_name`, `on_notification`, `mobile`, `new_window_mode`) can be passed directly as keyword arguments.
 - All standard `start()` parameters (`user_data_dir`, `browser_path`, `extra_args`, `proxy`, `keep_open`, `stealth`, `adblock`, `hide_window`, `reuse_existing`) are forwarded cleanly.
 
 ### Returns
 
-[`DesktopHandle`](desktop-types.md#desktophandle) (supports `async with`, exposes `.tab`, `.browser`, `.notify()`, `.restore()`, `.switch_mode()`, `.close()`).
+[`DesktopHandle`](desktop-types.md#desktophandle) (supports `async with`, exposes `.tab`, `.browser`, `.child_handles`, `.notify()`, `.new_window()`, `.restore()`, `.switch_mode()`, `.close()`).
 
 ---
 

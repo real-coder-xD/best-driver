@@ -12,6 +12,7 @@
   - Blocks browser context menus (`context_menu="block"`) while preserving native Cut/Copy/Paste inside `<input>`, `<textarea>`, `contentEditable`, and selected text (`allow_edit_menu=True`).
   - Blocks browser dev/refresh shortcuts (`F5`, `F12`, `Ctrl+R/P/S/U`, `Ctrl+Shift+I/J/C`) when `block_shortcuts=True`.
   - Routes `alert()` / `confirm()` / `prompt()` into clean Closed Shadow toasts (`dialogs="toast"`), or `"accept"`, `"dismiss"`, `"native"`.
+  - **Consistent New Windows (`new_window_mode="inherit" | "block" | "native"`, default `"inherit"`)**: pressing `Ctrl+N` or opening a popup (`window.open` / `target="_blank"`) automatically matches Window 1's exact mode (`app → app` opens a chromeless `--app=`-style window sharing the live session, mobile emulation, guards, and Win32 chrome; `browser → browser` keeps a regular browser window inheriting active options). Use `new_window_mode="block"` for single-window kiosk apps, or call `await handle.new_window(url)` programmatically.
 - **Native Rust Win32 Window Chrome** (Windows; safe no-op on macOS/Linux):
   - Custom taskbar icon (`icon="assets/app.ico"`, validated atomically via `LoadImageW`, sets both small + large `WM_SETICON`, frees owned `HICON`s on `restore()`/`stop()`/`Drop`).
   - Custom taskbar identity (`app_id="com.yourorg.myapp"` via `PKEY_AppUserModel_ID`) so Windows Explorer groups your app separately from Chrome.

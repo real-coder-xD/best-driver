@@ -1022,6 +1022,7 @@ if __name__ == "__main__":
 
 Turn any URL into a standalone desktop or portrait Android/iOS mobile app window (`--app=`, zero tab bar or address bar) while preserving full `best-driver` stealth, profiles, and CDP control:
 - **Reversible UX guards (`isolated=True`, `world_name="__bd_app"`):** blocks browser context menus (preserving copy/paste inside inputs & selections) and browser shortcuts (`F5`, `F12`, `Ctrl+R/P/S/U`, `Ctrl+Shift+I/J/C`), converts `alert()`/`confirm()`/`prompt()` into Closed Shadow toasts, and restores everything cleanly via `await handle.restore()`.
+- **Consistent New Windows (`new_window_mode="inherit" | "block" | "native"`, default `"inherit"`):** pressing `Ctrl+N`, clicking `target="_blank"`, or calling `await handle.new_window()` keeps every child window in the exact same mode (`app -> app` opens a chromeless `--app=`-style window inheriting session cookies, mobile emulation, guards, and Win32 chrome; `browser -> browser` keeps a regular browser window). Round-trip `app -> browser -> app` via `await handle.switch_mode(...)` preserves session state cleanly.
 - **Native Rust Win32 chrome (Windows, safe no-op on macOS/Linux):** optional `frameless=True`, custom `.ico` `icon`, taskbar `app_id` (`PKEY_AppUserModel_ID`), and sticky `title` — all saved and restored cleanly.
 - **Version-matched Android & iOS mobile presets (`ANDROID_DEVICES`, `IOS_DEVICES`, `MOBILE_DEVICES`):** real touch emulation (`maxTouchPoints=5`, `tap()`, `touch_swipe()`), matching GREASE Client Hints (`Sec-CH-UA-Mobile: ?1`, `model`, `platformVersion`), and Web Worker `platform` parity (`workerConsistency` green).
 
@@ -1038,10 +1039,13 @@ async def main() -> None:
         app_id="com.example.myapp",   # separates Windows taskbar icon/grouping from Chrome
         # icon="assets/app.ico",      # optional Windows .ico file (user-provided)
         size=(1100, 720),
+        new_window_mode="inherit",    # "inherit" (app->app / browser->browser) | "block" | "native"
     ) as app:
         await app.notify("Ready", "Desktop mode active", level="success")
-        # Switch live to a normal browser window sharing the same session:
-        # await app.switch_mode("browser", open_browser_window=True, close_previous=True)
+        # Open a second chromeless app window sharing cookies/session (same as pressing Ctrl+N):
+        # win2 = await app.new_window()
+        # Switch live to a normal browser window (and back via switch_mode("app")):
+        # br = await app.switch_mode("browser", open_browser_window=True, close_previous=True)
 
     # 2) Portrait Android or iOS Mobile App (boots blank data: URL so desktop UA never leaks)
     async with await best_driver.start_mobile_app(

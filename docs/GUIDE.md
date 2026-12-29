@@ -739,10 +739,14 @@ async def main() -> None:
         context_menu="block",          # blocks Chrome context menu; keeps copy/paste in inputs
         block_shortcuts=True,          # blocks F5, F12, Ctrl+R/P/S/U, Ctrl+Shift+I/J/C
         dialogs="toast",               # routes alert()/confirm()/prompt() into Closed Shadow toasts
+        new_window_mode="inherit",     # "inherit" (Ctrl+N/popup stays app->app) | "block" | "native"
     ) as app:
         await app.notify("App Ready", "Running in standalone app mode", level="success")
-        # Live toggle back to regular browser mode (keeps session live):
-        # await app.switch_mode("browser", open_browser_window=True, close_previous=True)
+        # Open a second chromeless app window (or press Ctrl+N directly):
+        # win2 = await app.new_window()
+        # Live toggle app -> browser -> app (keeps session/cookies live):
+        # br = await app.switch_mode("browser", open_browser_window=True, close_previous=True)
+        # app2 = await br.switch_mode("app")
 
     # Standalone Portrait Mobile App (Android or iOS)
     async with await best_driver.start_mobile_app(
@@ -760,13 +764,13 @@ if __name__ == "__main__":
 ```
 
 **Design & Stealth Notes:**
-- **Zero Main World Pollution:** context-menu and shortcut guards live inside an isolated V8 world (`world_name="__bd_app"`), never touching Main World globals. `await handle.restore()` removes the persistent init script (`tab.remove_init_script()`), detaches live listeners, restores Win32 chrome, and clears mobile emulation.
+- **Zero Main World Pollution & Consistent New Windows:** context-menu and shortcut guards live inside an isolated V8 world (`world_name="__bd_app"`), never touching Main World globals. With `new_window_mode="inherit"` (default), `Ctrl+N`, `target="_blank"` popups, and `await handle.new_window()` keep every child window in the exact same mode (`app → app` opens a chromeless window from `about:blank` first so Android/iOS UA never leaks; `browser → browser` keeps regular browser chrome). `await handle.restore()` removes all init scripts (including `child_handles`), detaches live listeners, restores Win32 chrome, and clears mobile emulation.
 - **Custom Icon (`icon=`) & Taskbar Identity (`app_id=`):** `best-driver` ships with zero extra image dependencies — users pass their own `.ico` path (`icon="path/to/app.ico"`). On Windows, `apply_window_chrome()` pre-validates the `.ico` atomically via `LoadImageW`, applies `WM_SETICON` (small + large) and `PKEY_AppUserModel_ID`, and destroys owned `HICON`s on restore/`stop()`/`Drop`. Pair `icon=` with `app_id="com.yourorg.app"` so Windows Explorer groups your app separately from Chrome.
 - **`frameless=True` Stealth Footgun:** stripping `WS_CAPTION | WS_THICKFRAME` sets `outerHeight - innerHeight == 0`. Keep `frameless=False` (default `--app=` thin titlebar, `39px` delta) on strict anti-bot sites; reserve `frameless=True` for internal/custom desktop UIs.
 - **Android vs. iOS Parity:**
   - **Android (`pixel_8`, `galaxy_s24`, ...):** highest stealth parity on Chromium (same Blink/V8 engine, authentic reduced UA `Android 10; K`, live-matched Chrome version & GREASE Client Hints, `Sec-CH-UA-Mobile: ?1`, `navigator.maxTouchPoints == 5`, and Web Worker `platform = "Linux armv81"` sync).
   - **iOS (`iphone_16`, `iphone_16_pro_max`, ...):** sets iOS Safari UA, `navigator.platform = "iPhone"` (including Web Workers), touch events, and cleanly deletes `Navigator.prototype.deviceMemory` & `window.chrome` so modern anti-bots (`Rebrowser`, `BotD`, `BrowserScan`, `deviceandbrowserinfo`, `CreepJS`) pass cleanly. Note that Chromium's Blink engine still differs from native iOS WebKit at deep hardware/CSS levels, so prefer Android presets for maximum anti-bot stealth.
-- **Interactive Demo:** see [`examples/desktop_app_demo.py`](https://github.com/real-coder-xD/best-driver/blob/main/examples/desktop_app_demo.py) (`--site`, `--mobile [preset]`, `--frameless`).
+- **Interactive Demo:** see [`examples/desktop_app_demo.py`](https://github.com/real-coder-xD/best-driver/blob/main/examples/desktop_app_demo.py) (`--site`, `--mobile [preset]`, `--frameless`, `--new-window-mode`).
 
 ---
 

@@ -67,12 +67,14 @@ DEMO_HTML = """<!doctype html>
       <li><b>Chuột phải trong ô nhập bên dưới:</b> vẫn giữ menu Copy/Paste.</li>
       <li><b>Phím F5 / F12 / Ctrl+R / Ctrl+Shift+I:</b> bị chặn khi đang bật.</li>
       <li><b>alert():</b> bị nuốt và hiển thị thành Closed Shadow toast.</li>
+      <li><b>Ctrl+N / target="_blank":</b> tự kế thừa mode (<code>app → app</code> hoặc <code>browser → browser</code>).</li>
     </ul>
     <label>Ô nhập test chuột phải (Copy/Paste):</label>
     <input id="edit-box" value="Bôi đen hoặc chuột phải tại đây để kiểm tra Copy/Paste" />
     <div class="row">
       <button onclick="alert('Xin chào từ alert() — không hiện popup Chrome!')">Test alert()</button>
       <button class="alt" onclick="log('Click nút lúc ' + new Date().toLocaleTimeString())">Ghi log</button>
+      <a href="/" target="_blank" style="display:inline-flex;align-items:center;background:#1d4ed8;color:#fff;padding:9px 14px;border-radius:8px;text-decoration:none;font-weight:600;">Mở target=_blank</a>
     </div>
     <pre id="log">Đang chờ thao tác...</pre>
   </div>
@@ -129,6 +131,12 @@ async def main() -> None:
         help=f"Chạy ở chế độ mobile app Android/iOS (presets: {', '.join(sorted(best_driver.MOBILE_DEVICES))})",
     )
     parser.add_argument("--frameless", action="store_true", help="Bỏ viền & title bar Win32 khi mở")
+    parser.add_argument(
+        "--new-window-mode",
+        choices=["inherit", "block", "native"],
+        default="inherit",
+        help="Chế độ khi bấm Ctrl+N hoặc mở popup (mặc định: inherit)",
+    )
     parser.add_argument("--url", default=None, help="URL tùy chọn (ghi đè --site)")
     args = parser.parse_args()
 
@@ -150,6 +158,7 @@ async def main() -> None:
             block_shortcuts=True,
             dialogs="toast",
             notifications="keep",
+            new_window_mode=args.new_window_mode,
             on_notification=on_notify,
         )
     else:
@@ -164,6 +173,7 @@ async def main() -> None:
             block_shortcuts=True,
             dialogs="toast",
             notifications="keep",
+            new_window_mode=args.new_window_mode,
             on_notification=on_notify,
         )
 
@@ -175,14 +185,16 @@ async def main() -> None:
         print("  1  : Mở https://bot.sannysoft.com/")
         print("  2  : Mở https://bot-detector.rebrowser.net/")
         print("  3  : Mở https://abrahamjuliot.github.io/creepjs/")
-        print("  4  : Mở trang demo local (chuột phải / phím tắt / alert)")
+        print("  4  : Mở trang demo local (chuột phải / phím tắt / alert / target=_blank)")
+        print("  n  : Mở cửa sổ mới cùng mode hiện tại (app -> app hoặc browser -> browser)")
+        print("  b  : Chuyển sang trình duyệt thường (app -> browser, chung session)")
+        print("  p  : Chuyển về lại chế độ App (browser -> app, giữ cookie/session)")
         print("  t  : Bắn thông báo toast + callback")
         print("  r  : Gỡ desktop mode (restore: trả chuột phải, phím tắt, viền Win32)")
-        print("  a  : Bật lại desktop mode")
+        print("  a  : Bật lại desktop mode trên tab hiện tại")
         print("  f  : Đổi frameless (Windows)")
         print("  m  : Bật / tắt giả lập Mobile (Android/iOS theo --mobile)")
-        print("  b  : Mở cửa sổ trình duyệt thường (chung session)")
-        print("  q  : Thoát\n")
+        print("  q  : Thoát (hoặc bấm trực tiếp Ctrl+N trên cửa sổ để test)\n")
 
         loop = asyncio.get_running_loop()
         frameless = args.frameless
@@ -260,11 +272,17 @@ async def main() -> None:
                     await handle.tab.clear_mobile_emulation()
                     await handle.tab.reload()
                     print("-> Mobile mode OFF (back to desktop)")
+            elif cmd == "n":
+                child = await handle.new_window()
+                print(f"-> Đã mở cửa sổ mới cùng mode={child.mode} (tổng child={len(handle.child_handles)}).")
             elif cmd == "b":
-                handle = await handle.switch_mode("browser", open_browser_window=True)
-                print("-> Đã restore & mở cửa sổ trình duyệt thường chung session.")
+                handle = await handle.switch_mode("browser", open_browser_window=True, close_previous=True)
+                print("-> Đã chuyển sang chế độ browser (chung session). Thử bấm Ctrl+N hoặc gõ 'n' / 'p'.")
+            elif cmd == "p":
+                handle = await handle.switch_mode("app")
+                print("-> Đã chuyển về lại chế độ app (giữ session). Thử bấm Ctrl+N hoặc gõ 'n' / 'b'.")
             elif cmd:
-                print("Lệnh hợp lệ: 1 / 2 / 3 / 4 / t / r / a / f / m / b / q")
+                print("Lệnh hợp lệ: 1 / 2 / 3 / 4 / n / b / p / t / r / a / f / m / q")
     finally:
         await handle.close()
         srv.shutdown()

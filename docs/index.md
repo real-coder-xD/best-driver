@@ -1,10 +1,10 @@
 # `best-driver` Documentation
 
-![best-driver v0.5.8](assets/banner.jpg)
+![best-driver v0.5.9](assets/banner.jpg)
 
 **Undetected, GIL-Free Chromium CDP Automation Engine for Python — Built in Pure Rust (`PyO3` + `Tokio`).**
 
-`best-driver` (`v0.5.8`) is a driverless browser automation, web scraping, and desktop/mobile app runtime for Python. Instead of wrapping `chromedriver` over HTTP or spawning a heavy Node.js sidecar, `best-driver` launches stock **Google Chrome, Chromium, Brave, or Microsoft Edge** directly and multiplexes every tab, popup, and cross-origin out-of-process iframe (OOPIF) over a **single browser-level Chrome DevTools Protocol (CDP) WebSocket** (`flatten: true`).
+`best-driver` (`v0.5.9`) is a driverless browser automation, web scraping, and desktop/mobile app runtime for Python. Instead of wrapping `chromedriver` over HTTP or spawning a heavy Node.js sidecar, `best-driver` launches stock **Google Chrome, Chromium, Brave, or Microsoft Edge** directly and multiplexes every tab, popup, and cross-origin out-of-process iframe (OOPIF) over a **single browser-level Chrome DevTools Protocol (CDP) WebSocket** (`flatten: true`).
 
 ---
 
@@ -12,7 +12,7 @@
 
 - **Zero External Runtime**: Ships as a pre-compiled native Rust extension (`cdylib`) across **14 PyPI wheel platforms** (Windows, manylinux, musllinux, macOS Intel & Apple Silicon). No Node.js, no `chromedriver`, no Selenium Grid.
 - **GIL-Free Tokio Multiplexer**: WebSocket framing, JSON-RPC 2.0 routing, Base64 decoding, concurrent `DOM.describeNode` fan-out, adblock matching, and Cubic Bézier trajectory physics run natively in Rust outside the Python GIL.
-- **Zero `Runtime.enable` Stealth**: Passes **57 / 57** on `bot.sannysoft.com` (`headless=True`) and **26 / 26** (`isBot: false`) on `are_you_a_bot_interactions` across Desktop, Android, and iOS. Immune to `console.debug(new Error())` and `mainWorldExecution` traps.
+- **Zero `Runtime.enable` Stealth**: Passes **57 / 57** on `bot.sannysoft.com`, **Pixelscan** (`consistent`, `No masking detected`, `bot-check` all Clear), **CreepJS** (`0% headless`, `0% stealth`, `0` Lies), and **26 / 26** (`isBot: false`) on `are_you_a_bot_interactions` across Desktop, Android, and iOS. Immune to `console.debug(new Error())` and `mainWorldExecution` traps.
 - **Unified Smart Locators & Closed Shadow DOM**: Query via CSS, XPath (`//`), visible text (`text:` / `t:`), attribute shorthand (`@name=q`), or Playwright-style ARIA locators (`get_by_role`, `get_by_label`, `get_by_test_id`) — transparently piercing both `mode: 'open'` and `mode: 'closed'` `#shadow-root` trees and cross-origin OOPIF `<iframe>`s without mutating the DOM.
 - **Native Rust Adblock Engine (`adblock-rust`)**: GIL-free network blocking, `$redirect` surrogates, `$removeparam`, stealth `adoptedStyleSheets` cosmetic hiding, uBlock scriptlets, and `~4.7 ms` binary `.dat` snapshots — with zero MITM proxy and 100% TLS/JA4 parity.
 - **Desktop & Mobile App Mode**: Turn any web app into a standalone chromeless Desktop window or portrait Android/iOS mobile app (`start_app()`, `start_mobile_app()`) with native Rust Win32 chrome, real touch events, GREASE Client Hints, and Web Worker `platform` parity.

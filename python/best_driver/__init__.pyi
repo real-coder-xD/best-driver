@@ -31,6 +31,7 @@ ClearOverlayMode = Literal["all", "cdp", "shadow"]
 HudPosition = Literal["top-right", "top-left", "bottom-right", "bottom-left"]
 ToastLevel = Literal["info", "success", "warn", "error"]
 ToastTheme = Literal["dark", "light", "glass", "minimal", "neon"]
+NewWindowMode = Literal["inherit", "block", "native"]
 
 _T = TypeVar("_T")
 _R = TypeVar("_R")
@@ -2523,6 +2524,7 @@ class DesktopOptions:
     world_name: str
     on_notification: Optional[Callable[[str, str], Any]]
     mobile: Union[bool, str, MobileDevice, None]
+    new_window_mode: NewWindowMode
 
     def __init__(
         self,
@@ -2540,6 +2542,7 @@ class DesktopOptions:
         world_name: str = "__bd_app",
         on_notification: Optional[Callable[[str, str], Any]] = None,
         mobile: Union[bool, str, MobileDevice, None] = None,
+        new_window_mode: NewWindowMode = "inherit",
     ) -> None: ...
     def resolved_mobile(self) -> Optional[MobileDevice]: ...
     def has_window_chrome(self) -> bool: ...
@@ -2556,6 +2559,8 @@ class DesktopHandle:
     script_ids: list[str]
     active: bool
 
+    @property
+    def child_handles(self) -> list[DesktopHandle]: ...
     async def notify(
         self,
         title: str,
@@ -2564,6 +2569,7 @@ class DesktopHandle:
         level: ToastLevel = "info",
         duration_ms: int = 3500,
     ) -> None: ...
+    async def new_window(self, url: Optional[str] = None) -> DesktopHandle: ...
     async def restore(self) -> None: ...
     async def switch_mode(
         self,
@@ -2670,6 +2676,7 @@ __all__ = [
     "MobileDevice",
     "MouseButton",
     "NetworkResponse",
+    "NewWindowMode",
     "PageError",
     "PageErrorStream",
     "PathLike",

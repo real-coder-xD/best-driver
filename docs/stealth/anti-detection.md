@@ -111,10 +111,12 @@ browser = await best_driver.start(headless=True, stealth="aggressive")
 | `Runtime.enable` `console.debug(err)` traps | `False` / `False` | Passed |
 | **Total Score** | **57 / 57 passed (0 failed, 0 warnings)** | **Passed** |
 
-### 2. Behavioral & Modern Detectors (`v0.5.8`)
+### 2. Behavioral & Modern Detectors (`v0.5.9`)
 
-| Target Suite | Desktop | Android (`pixel_8`) | iOS (`iphone_16`) |
+| Target Suite | Desktop (Headful & Headless) | Android (`pixel_8`) | iOS (`iphone_16`) |
 | :--- | :---: | :---: | :---: |
+| `pixelscan.net/fingerprint-check` & `bot-check` | **Consistent / All Clear** | Clean | Clean |
+| `abrahamjuliot.github.io/creepjs/` (`stealth="standard"`) | **`0% headless`, `0% stealth`, `0` Lies** | Clean | Clean |
 | `bot-detector.rebrowser.net` (incl. `workerConsistency`, `mainWorldExecution` with `isolated=True`) | Clean | Clean | Clean |
 | `are_you_a_bot_interactions` (`click` + `human_type` / `tap`) | **26/26 `isBot: false`** | **26/26 `isBot: false`** | **26/26 `isBot: false`** |
 | `BotD` / `BrowserScan` / `deviceandbrowserinfo` | Clean | Clean | Clean |

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import sys
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -15,6 +17,8 @@ from best_driver.desktop import (
     DesktopHandle,
     DesktopOptions,
     MobileDevice,
+    _compute_app_inner_size,
+    _is_newtab_url,
     apply_desktop_mode,
     build_app_launch_args,
     build_desktop_init_script,
@@ -733,3 +737,409 @@ def test_desktop_public_exports() -> None:
         assert hasattr(best_driver, name), f"missing export: {name}"
         assert name in best_driver.__all__, f"missing from __all__: {name}"
     assert isinstance(DesktopHandle, type)
+
+
+def test_new_window_mode_validation_and_helpers() -> None:
+    assert DesktopOptions().new_window_mode == "inherit"
+    assert DesktopOptions(new_window_mode="block").new_window_mode == "block"
+    assert DesktopOptions(new_window_mode="native").new_window_mode == "native"
+    with pytest.raises(ValueError, match="new_window_mode"):
+        DesktopOptions(new_window_mode="invalid")  # type: ignore[arg-type]
+
+    assert _is_newtab_url("chrome://newtab/") is True
+    assert _is_newtab_url("chrome://new-tab-page/") is True
+    assert _is_newtab_url("edge://newtab/") is True
+    assert _is_newtab_url("brave://newtab/") is True
+    assert _is_newtab_url("https://example.com/") is False
+    assert _is_newtab_url("about:blank") is False
+    assert _is_newtab_url(None) is False
+
+    assert _compute_app_inner_size(DesktopOptions(size=(800, 600), frameless=False)) == (784, 561)
+    assert _compute_app_inner_size(DesktopOptions(size=(800, 600), frameless=True)) == (800, 600)
+    assert _compute_app_inner_size(DesktopOptions(mobile="pixel_8")) == (412, 915)
+    assert _compute_app_inner_size(DesktopOptions(mobile="iphone_16")) == (393, 852)
+
+
+def test_new_window_mode_block_and_inherit_unit() -> None:
+    async def run() -> None:
+        # 1) new_window_mode="block" closes newly spawned tabs immediately
+        closed_child = MagicMock()
+        closed_child.target_id = "T-BLOCKED"
+        closed_child.close = AsyncMock(return_value=None)
+
+        popup_stream = MagicMock()
+        popup_stream.next = AsyncMock(
+            side_effect=[
+                {"params": {"targetInfo": {"targetId": "T-BLOCKED", "openerId": None}}},
+                None,
+            ]
+        )
+        popup_stream.close = MagicMock()
+
+        tab = MagicMock()
+        tab.target_id = "T-ROOT"
+        tab.context_id = None
+        tab.add_init_script = AsyncMock(return_value="s-1")
+        tab.remove_init_script = AsyncMock(return_value=None)
+        tab.evaluate = AsyncMock(return_value=None)
+        tab.auto_dialog = MagicMock()
+        tab._event_stream = None
+        tab._popup_event_stream = MagicMock(return_value=popup_stream)
+        tab._attach_target = AsyncMock(return_value=closed_child)
+
+        handle = await apply_desktop_mode(tab, mode="app", new_window_mode="block", dialogs="dismiss")
+        await asyncio.sleep(0.05)
+        closed_child.close.assert_awaited_once()
+        assert handle.child_handles == []
+        await handle.restore()
+
+        # 2) mode="browser" + new_window_mode="inherit" adopts child tab in browser mode (browser -> browser)
+        child_tab = MagicMock()
+        child_tab.target_id = "T-CHILD-BR"
+        child_tab.context_id = None
+        child_tab.url = AsyncMock(return_value="https://example.com/page2")
+        child_tab.add_init_script = AsyncMock(return_value="s-child")
+        child_tab.remove_init_script = AsyncMock(return_value=None)
+        child_tab.evaluate = AsyncMock(return_value=None)
+        child_tab.auto_dialog = MagicMock()
+        child_tab._event_stream = None
+        child_tab._popup_event_stream = None
+
+        popup_stream_br = MagicMock()
+        popup_stream_br.next = AsyncMock(
+            side_effect=[
+                {"params": {"targetInfo": {"targetId": "T-CHILD-BR", "openerId": None}}},
+                None,
+            ]
+        )
+        popup_stream_br.close = MagicMock()
+
+        tab_br = MagicMock()
+        tab_br.target_id = "T-ROOT-BR"
+        tab_br.context_id = None
+        tab_br.add_init_script = AsyncMock(return_value="s-root")
+        tab_br.remove_init_script = AsyncMock(return_value=None)
+        tab_br.evaluate = AsyncMock(return_value=None)
+        tab_br.auto_dialog = MagicMock()
+        tab_br._event_stream = None
+        tab_br._popup_event_stream = MagicMock(return_value=popup_stream_br)
+        tab_br._attach_target = AsyncMock(return_value=child_tab)
+
+        br_handle = await apply_desktop_mode(tab_br, mode="browser", new_window_mode="inherit", dialogs="dismiss")
+        await asyncio.sleep(0.05)
+        assert len(br_handle.child_handles) == 1
+        assert br_handle.child_handles[0].mode == "browser"
+        assert br_handle.child_handles[0].active is True
+        child_tab.add_init_script.assert_awaited_once()
+
+        # Restoring root handle must cascade restore to all child handles cleanly.
+        await br_handle.restore()
+        child_tab.remove_init_script.assert_awaited_once_with("s-child")
+        assert br_handle.child_handles == []
+
+    asyncio.run(run())
+
+
+def test_new_window_mode_block_and_inherit_e2e(server_url: str) -> None:
+    """Headless E2E (runs on all platforms): verify popup inheritance and block mode."""
+
+    async def run() -> None:
+        # 1) inherit mode in browser -> browser: popup inherits guards + Android mobile emulation
+        async with await best_driver.start(headless=True) as browser:
+            tab = await browser.get(f"{server_url}/", wait_until="load")
+            handle = await best_driver.apply_desktop_mode(
+                tab,
+                browser=browser,
+                mode="browser",
+                mobile="pixel_8",
+                new_window_mode="inherit",
+                dialogs="dismiss",
+            )
+            # Trigger a popup from the page; watcher should adopt it automatically.
+            await tab.evaluate(f"window.open('{server_url}/', '_blank'); true")
+            for _ in range(40):
+                if len(handle.child_handles) >= 1:
+                    break
+                await asyncio.sleep(0.1)
+            assert len(handle.child_handles) == 1
+            child = handle.child_handles[0]
+            assert child.mode == "browser"
+            assert child.active is True
+            assert await child.tab.evaluate("globalThis.__bd_app_active", isolated=True, world_name="__bd_app") is True
+            assert await child.tab.evaluate("navigator.platform") == "Linux armv81"
+            assert await child.tab.evaluate("navigator.maxTouchPoints") == 5
+
+            await handle.restore()
+            assert await child.tab.evaluate("Boolean(globalThis.__bd_app_active)", isolated=True, world_name="__bd_app") is False
+
+        # 2) block mode closes newly opened popups automatically
+        async with await best_driver.start(headless=True) as browser:
+            tab = await browser.get(f"{server_url}/", wait_until="load")
+            handle = await best_driver.apply_desktop_mode(
+                tab,
+                browser=browser,
+                mode="app",
+                new_window_mode="block",
+                dialogs="dismiss",
+            )
+            await tab.evaluate(f"window.open('{server_url}/', '_blank'); true")
+            await asyncio.sleep(0.6)
+            assert len(await browser.tabs()) == 1
+            await handle.restore()
+
+    asyncio.run(run())
+
+
+_HEADFUL_SKIP = pytest.mark.skipif(
+    sys.platform.startswith("linux") and not os.environ.get("DISPLAY"),
+    reason="Headful --app window geometry tests require an active display",
+)
+
+
+@_HEADFUL_SKIP
+def test_headful_app_to_app_browser_to_browser_and_roundtrip_e2e(server_url: str) -> None:
+    """Real headful E2E verifying:
+    - app -> app (new_window() and stray chrome://newtab/ Ctrl+N conversion stay chromeless, delta <= 55)
+    - app -> browser (switch_mode restores app chrome & opens TYPE_NORMAL browser window, delta > 60)
+    - browser -> browser (new_window() and active mode='browser' stay TYPE_NORMAL, delta > 60)
+    - browser -> app (switch_mode('app') relaunches chromeless app preserving cookies & app -> app)
+    """
+
+    async def _delta(tab: best_driver.Tab) -> int:
+        val = await tab.evaluate(
+            "Math.round(window.outerHeight - window.innerHeight)",
+            isolated=True,
+            world_name="__bd_app",
+        )
+        return int(val)
+
+    async def run() -> None:
+        url = f"{server_url}/"
+        # === Phase 1: start in APP mode (app -> app) ===
+        app = await best_driver.start_app(
+            url,
+            size=(620, 500),
+            dialogs="dismiss",
+            new_window_mode="inherit",
+        )
+        app2: best_driver.DesktopHandle | None = None
+        try:
+            assert app.mode == "app" and app.active is True
+            d1 = await _delta(app.tab)
+            assert d1 <= 55, f"Window 1 must be chromeless app, got delta={d1}"
+
+            # Set a session cookie in Window 1 to verify sharing across app->app->browser->app.
+            await app.tab.set_cookie("bd_roundtrip", "ok_v1")
+
+            # 1a) Programmatic app -> app via new_window()
+            win2 = await app.new_window()
+            assert win2.mode == "app" and win2.active is True
+            d2 = await _delta(win2.tab)
+            assert d2 <= 55, f"app -> app Window 2 must stay chromeless app, got delta={d2}"
+            assert await win2.tab.evaluate("globalThis.__bd_app_active", isolated=True, world_name="__bd_app") is True
+            cookies2 = {c["name"]: c["value"] for c in await win2.tab.cookies()}
+            assert cookies2.get("bd_roundtrip") == "ok_v1"
+
+            # 1b) Simulated Ctrl+N stray TYPE_NORMAL chrome://newtab/ target -> converted to chromeless app!
+            assert app.browser is not None
+            stray = await app.browser.new_tab("chrome://newtab/", new_window=True)
+            await getattr(app, "_handle_new_target")(stray.target_id, None, None)
+            assert len(app.child_handles) == 2
+            win3 = app.child_handles[-1]
+            assert win3.mode == "app" and win3.active is True
+            d3 = await _delta(win3.tab)
+            assert d3 <= 55, f"Ctrl+N converted window must be chromeless app, got delta={d3}"
+
+            # === Phase 2: switch app -> browser (and test browser -> browser) ===
+            br = await app.switch_mode("browser", open_browser_window=True, close_previous=True)
+            assert br is app
+            assert br.mode == "browser" and br.active is False
+            await br.tab.wait_for_load("load")
+            d_br1 = await _delta(br.tab)
+            assert d_br1 > 60, f"Switched browser window must have normal tab+URL chrome, got delta={d_br1}"
+            # Old app windows must be closed.
+            assert br.browser is not None
+            assert len(await br.browser.tabs()) == 1
+            cookies_br = {c["name"]: c["value"] for c in await br.tab.cookies()}
+            assert cookies_br.get("bd_roundtrip") == "ok_v1"
+
+            # 2a) browser -> browser (inactive plain browser)
+            br2 = await br.new_window()
+            assert br2.mode == "browser"
+            await br2.tab.wait_for_load("load")
+            d_br2 = await _delta(br2.tab)
+            assert d_br2 > 60, f"browser -> browser must remain normal browser window, got delta={d_br2}"
+            await br2.tab.close()
+
+            # 2b) browser -> browser (active mode='browser' handle keeps normal chrome + inherits guards)
+            br_guarded = await best_driver.apply_desktop_mode(
+                br.tab,
+                browser=br.browser,
+                mode="browser",
+                dialogs="dismiss",
+                new_window_mode="inherit",
+            )
+            br_child = await br_guarded.new_window()
+            assert br_child.mode == "browser" and br_child.active is True
+            await br_child.tab.wait_for_load("load")
+            d_br_child = await _delta(br_child.tab)
+            assert d_br_child > 60, f"active browser -> browser must keep normal chrome, got delta={d_br_child}"
+            assert await br_child.tab.evaluate("globalThis.__bd_app_active", isolated=True, world_name="__bd_app") is True
+            await br_guarded.restore()
+            await br_child.tab.close()
+
+            # === Phase 3: switch browser -> app (and verify app -> app works again) ===
+            app2 = await br.switch_mode("app")
+            assert app2.mode == "app" and app2.active is True
+            d_app2_1 = await _delta(app2.tab)
+            assert d_app2_1 <= 55, f"browser -> app relaunch must be chromeless app, got delta={d_app2_1}"
+            cookies_app2 = {c["name"]: c["value"] for c in await app2.tab.cookies()}
+            assert cookies_app2.get("bd_roundtrip") == "ok_v1"
+
+            app2_win2 = await app2.new_window()
+            assert app2_win2.mode == "app" and app2_win2.active is True
+            d_app2_2 = await _delta(app2_win2.tab)
+            assert d_app2_2 <= 55, f"post-roundtrip app -> app must be chromeless app, got delta={d_app2_2}"
+        finally:
+            if app2 is not None:
+                await app2.close()
+            else:
+                await app.close()
+
+    asyncio.run(run())
+
+
+@_HEADFUL_SKIP
+def test_headful_mobile_app_to_app_inherits_android_and_worker_e2e(server_url: str) -> None:
+    """Real headful E2E: Android Mobile App Window 2 inherits chromeless app + Android UA/touch/Worker."""
+
+    worker_js = """new Promise((resolve, reject) => {
+        const blob = new Blob([
+            "self.postMessage({ ua: navigator.userAgent, platform: navigator.platform });"
+        ], { type: "application/javascript" });
+        const url = URL.createObjectURL(blob);
+        const w = new Worker(url);
+        const timer = setTimeout(() => { w.terminate(); reject(new Error('worker timeout')); }, 5000);
+        w.onerror = (err) => { clearTimeout(timer); w.terminate(); reject(new Error(err.message || 'worker error')); };
+        w.onmessage = (e) => { clearTimeout(timer); w.terminate(); URL.revokeObjectURL(url); resolve(e.data); };
+    })"""
+
+    async def run() -> None:
+        async with await best_driver.start_mobile_app(
+            f"{server_url}/",
+            device="pixel_8",
+            dialogs="dismiss",
+            new_window_mode="inherit",
+        ) as mobile:
+            win2 = await mobile.new_window()
+            assert win2.mode == "app" and win2.active is True
+            delta2 = int(
+                await win2.tab.evaluate(
+                    "Math.round(window.outerHeight - window.innerHeight)",
+                    isolated=True,
+                    world_name="__bd_app",
+                )
+            )
+            assert delta2 <= 55, f"Mobile app Window 2 must stay chromeless, got delta={delta2}"
+            assert await win2.tab.evaluate("navigator.platform") == "Linux armv81"
+            assert await win2.tab.evaluate("navigator.maxTouchPoints") == 5
+            assert await win2.tab.evaluate("screen.width") == 412
+            assert await win2.tab.evaluate("window.opener === null") is True
+            w2 = await win2.tab.evaluate(worker_js)
+            assert w2["platform"] == "Linux armv81"
+            assert "Android 10; K" in w2["ua"]
+
+    asyncio.run(run())
+
+
+@_HEADFUL_SKIP
+def test_headful_adversarial_pruning_opener_w1_closed_and_ios_roundtrip_e2e(server_url: str) -> None:
+    """Adversarial headful E2E covering subtle new-window edge cases:
+    1) Closing a child window auto-prunes `child_handles` (no dead handle leak).
+    2) `new_window()` clears `window.opener` so Window 2 never leaks a back-reference to Window 1.
+    3) Closing Window 1 while Window 2 is alive still lets `app.new_window()` spawn a chromeless
+       app window (`delta <= 55`) and lets `app.switch_mode('browser')` succeed cleanly.
+    4) iOS `iphone_16` `app -> app` inherits chromeless app + iOS platform/worker parity, and
+       survives a full `app -> browser -> app` round-trip.
+    """
+
+    worker_js = """new Promise((resolve, reject) => {
+        const blob = new Blob([
+            "self.postMessage({ ua: navigator.userAgent, platform: navigator.platform });"
+        ], { type: "application/javascript" });
+        const url = URL.createObjectURL(blob);
+        const w = new Worker(url);
+        const timer = setTimeout(() => { w.terminate(); reject(new Error('worker timeout')); }, 5000);
+        w.onerror = (err) => { clearTimeout(timer); w.terminate(); reject(new Error(err.message || 'worker error')); };
+        w.onmessage = (e) => { clearTimeout(timer); w.terminate(); URL.revokeObjectURL(url); resolve(e.data); };
+    })"""
+
+    async def _delta(tab: best_driver.Tab) -> int:
+        return int(
+            await tab.evaluate(
+                "Math.round(window.outerHeight - window.innerHeight)",
+                isolated=True,
+                world_name="__bd_app",
+            )
+        )
+
+    async def run() -> None:
+        url = f"{server_url}/"
+        # 1 + 2 + 3: pruning, opener isolation, and Window 1 closed while Window 2 alive
+        async with await best_driver.start_app(url, size=(600, 480), dialogs="dismiss") as app:
+            w2 = await app.new_window()
+            assert len(app.child_handles) == 1
+            assert await _delta(w2.tab) <= 55
+            assert await w2.tab.evaluate("window.opener === null") is True
+
+            # Close child -> must auto-prune from child_handles
+            await w2.tab.close()
+            for _ in range(30):
+                if len(app.child_handles) == 0:
+                    break
+                await asyncio.sleep(0.05)
+            assert len(app.child_handles) == 0
+
+            # Open another child, close Window 1, then call app.new_window() -> must stay chromeless app
+            w2b = await app.new_window()
+            await app.tab.close()
+            await asyncio.sleep(0.2)
+            w3 = await app.new_window()
+            assert await _delta(w3.tab) <= 55, "Window 3 must stay chromeless even after Window 1 closed"
+            assert await w3.tab.evaluate("window.opener === null") is True
+
+            # Switching app -> browser after Window 1 closed must still succeed cleanly
+            br = await app.switch_mode("browser", open_browser_window=True, close_previous=True)
+            await br.tab.wait_for_load("load")
+            assert await _delta(br.tab) > 60
+            assert br.browser is not None
+            assert len(await br.browser.tabs()) == 1
+
+        # 4: iOS iphone_16 app -> app + app -> browser -> app round-trip
+        ios = await best_driver.start_mobile_app(url, device="iphone_16", dialogs="dismiss")
+        ios2: best_driver.DesktopHandle | None = None
+        try:
+            w_ios2 = await ios.new_window()
+            assert await _delta(w_ios2.tab) <= 55
+            assert await w_ios2.tab.evaluate("window.opener === null") is True
+            assert await w_ios2.tab.evaluate("navigator.platform") == "iPhone"
+            assert await w_ios2.tab.evaluate("typeof window.chrome") == "undefined"
+            w_info = await w_ios2.tab.evaluate(worker_js)
+            assert w_info["platform"] == "iPhone"
+
+            br_ios = await ios.switch_mode("browser", open_browser_window=True, close_previous=True)
+            await br_ios.tab.wait_for_load("load")
+            assert await _delta(br_ios.tab) > 60
+            assert await br_ios.tab.evaluate("navigator.platform") != "iPhone"
+
+            ios2 = await br_ios.switch_mode("app")
+            assert ios2.mode == "app" and ios2.active is True
+            assert await _delta(ios2.tab) <= 55
+            assert await ios2.tab.evaluate("navigator.platform") == "iPhone"
+        finally:
+            if ios2 is not None:
+                await ios2.close()
+            else:
+                await ios.close()
+
+    asyncio.run(run())
